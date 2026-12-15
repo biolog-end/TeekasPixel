@@ -1,0 +1,9 @@
+[package]
+name = "teekas_pixel_core"
+version = "0.1.0"
+edition = "2021"
+description = "Conservation-of-pixels rearrangement: cost model, exact and swap solvers"
+
+[dependencies]
+rayon = "1.12.0"
+rand = { version = "0.8.5", features = ["small_rng"] }

@@ -1,0 +1,553 @@
+use rand::{rngs::SmallRng, Rng, SeedableRng};
+use rayon::prelude::*;
+
+use crate::cost::{cost, cost_raw, CostParams, DistanceLaw, Grid, Target};
+
+/// The element currently occupying a slot. Kept inline (not by index) so a
+/// swap test touches two contiguous records instead of chasing pointers.
+#[derive(Clone, Copy, Debug)]
+pub struct Cell<const D: usize = 3> {
+    pub lab: [f32; D],
+    pub anchor: [f32; 2],
+    pub id: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RoundStats {
+    pub attempted: u64,
+    pub accepted: u64,
+    pub delta: f64,
+}
+
+impl RoundStats {
+    fn merge(self, o: Self) -> Self {
+        Self {
+            attempted: self.attempted + o.attempted,
+            accepted: self.accepted + o.accepted,
+            delta: self.delta + o.delta,
+        }
+    }
+}
+
+/// Pairs every slot with the slot `(dx, dy)` away, without overlaps.
+///
+/// Along the axis that has a non-zero offset, slots are split into bands of
+/// `|offset|`; even bands are the "first" member of a pair and their partner
+/// always lands in an odd band. Each slot is in at most one pair, so all pairs
+/// of a round can be tested in parallel without locks.
+#[derive(Clone, Copy, Debug)]
+pub struct Offset {
+    pub dx: i32,
+    pub dy: i32,
+    pub phase: i32,
+}
+
+impl Offset {
+    #[inline]
+    pub fn is_first(&self, x: i32, y: i32) -> bool {
+        let (coord, d) = if self.dx != 0 {
+            (x, self.dx)
+        } else {
+            (y, self.dy)
+        };
+        let band = (coord + self.phase).div_euclid(d.abs());
+        (band.rem_euclid(2) == 0) == (d > 0)
+    }
+
+    /// Random direction, log-uniform length from one slot up to `max_len`
+    /// (0 = the whole picture): short hops polish detail, long ones carry
+    /// colours across the picture.
+    pub fn random(rng: &mut SmallRng, grid: Grid, max_len: u32) -> Self {
+        let full = grid.width.max(grid.height);
+        let max_len = if max_len == 0 { full } else { max_len.min(full) }.max(2) as f32;
+        let len = (rng.gen::<f32>() * max_len.ln()).exp();
+        let angle = rng.gen::<f32>() * std::f32::consts::TAU;
+        let mut dx = (len * angle.cos()).round() as i32;
+        let mut dy = (len * angle.sin()).round() as i32;
+        if dx == 0 && dy == 0 {
+            if rng.gen() {
+                dx = 1;
+            } else {
+                dy = 1;
+            }
+        }
+        let span = if dx != 0 { dx.abs() } else { dy.abs() };
+        Self {
+            dx,
+            dy,
+            phase: rng.gen_range(0..span * 2),
+        }
+    }
+}
+
+#[inline]
+fn hash(index: u32, seed: u32) -> u32 {
+    let mut v = index.wrapping_mul(0x9E37_79B9) ^ seed;
+    v ^= v >> 16;
+    v = v.wrapping_mul(0x7FEB_352D);
+    v ^= v >> 15;
+    v = v.wrapping_mul(0x846C_A68B);
+    v ^ (v >> 16)
+}
+
+/// Exponential(1) sample from a hash of `(index, seed)`.
+#[inline]
+fn exp_sample(index: u32, seed: u32) -> f32 {
+    let u = ((hash(index, seed) >> 8) as f32 + 0.5) / (1u32 << 24) as f32;
+    -u.ln()
+}
+
+/// Knobs of one swap round.
+#[derive(Clone, Copy, Debug)]
+pub struct RoundOpts {
+    /// `> 0` also accepts worse swaps with probability `exp(-delta / t)`
+    /// (simulated annealing): lets chains of moves escape minima a single
+    /// pair swap cannot.
+    pub temperature: f32,
+    /// Longest swap distance in slots, 0 = unlimited.
+    pub max_radius: u32,
+    /// A swap must lower the cost by more than this to be made.
+    pub min_gain: f32,
+}
+
+impl Default for RoundOpts {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            max_radius: 0,
+            min_gain: 0.0,
+        }
+    }
+}
+
+/// An improving swap found by `best_swaps`: `(delta, slot a, slot b)`.
+type Candidate = (f32, u32, u32);
+
+struct SyncPtr<const D: usize>(*mut Cell<D>);
+unsafe impl<const D: usize> Send for SyncPtr<D> {}
+unsafe impl<const D: usize> Sync for SyncPtr<D> {}
+
+/// A slot's look and weight side by side: one load per slot in the hot loop
+/// instead of two (16 bytes for pixels).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct SlotLook<const D: usize> {
+    lab: [f32; D],
+    w: f32,
+}
+
+/// Fast engine: parallel rounds of improving pairwise swaps. Every round only
+/// exchanges slot contents, so the multiset of colours is conserved exactly.
+pub struct SwapSolver<const D: usize = 3> {
+    grid: Grid,
+    cells: Vec<Cell<D>>,
+    target: Target<D>,
+    packed: Vec<SlotLook<D>>,
+    rng: SmallRng,
+}
+
+fn pack<const D: usize>(t: &Target<D>) -> Vec<SlotLook<D>> {
+    t.lab.iter().zip(&t.weight).map(|(&lab, &w)| SlotLook { lab, w }).collect()
+}
+
+impl<const D: usize> SwapSolver<D> {
+    /// Identity start: element `i` sits in slot `i` and is anchored there.
+    pub fn new(grid: Grid, elem_lab: &[[f32; D]], target: Target<D>) -> Self {
+        assert_eq!(elem_lab.len(), grid.len());
+        assert_eq!(target.len(), grid.len());
+        let cells = elem_lab
+            .iter()
+            .enumerate()
+            .map(|(i, &lab)| Cell {
+                lab,
+                anchor: grid.slot_pos(i),
+                id: i as u32,
+            })
+            .collect();
+        Self {
+            grid,
+            cells,
+            packed: pack(&target),
+            target,
+            rng: SmallRng::seed_from_u64(0x7ee_ca5),
+        }
+    }
+
+    pub fn grid(&self) -> Grid {
+        self.grid
+    }
+
+    pub fn cells(&self) -> &[Cell<D>] {
+        &self.cells
+    }
+
+    /// New target picture. Anchors move to the slots elements occupy now, so
+    /// the travel penalty is measured from where they currently are.
+    pub fn retarget(&mut self, target: Target<D>) {
+        assert_eq!(target.len(), self.grid.len());
+        self.packed = pack(&target);
+        self.target = target;
+        let grid = self.grid;
+        self.cells
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(s, c)| c.anchor = grid.slot_pos(s));
+    }
+
+    /// Fast streaming retarget for video/webcam frames: updates the target,
+    /// re-packs in place without reallocating, moves anchors to current slots,
+    /// and returns the new total cost in a single parallel pass.
+    pub fn retarget_live(&mut self, target: Target<D>) -> f64 {
+        assert_eq!(target.len(), self.grid.len());
+        let grid = self.grid;
+        self.target = target;
+        self.packed.resize(
+            self.target.lab.len(),
+            SlotLook {
+                lab: [0.0; D],
+                w: 1.0,
+            },
+        );
+        let labs = &self.target.lab;
+        let weights = &self.target.weight;
+        self.cells
+            .par_iter_mut()
+            .zip(self.packed.par_iter_mut())
+            .enumerate()
+            .map(|(s, (c, p))| {
+                c.anchor = grid.slot_pos(s);
+                let lab = labs[s];
+                let w = weights[s];
+                *p = SlotLook { lab, w };
+                // Anchor == slot_pos, so travel distance is 0.
+                let mut colour = 0.0f32;
+                for (a, b) in c.lab.iter().zip(lab.iter()) {
+                    let t = a - b;
+                    colour += t * t;
+                }
+                (w * colour) as f64
+            })
+            .sum()
+    }
+
+    pub fn target(&self) -> &Target<D> {
+        &self.target
+    }
+
+    /// Changes how much each slot's colour matters, without re-anchoring.
+    pub fn set_weights(&mut self, weight: Vec<f32>) {
+        assert_eq!(weight.len(), self.grid.len());
+        self.target.weight = weight;
+        self.packed = pack(&self.target);
+    }
+
+    /// Exchanges the contents of two slots.
+    pub fn swap_slots(&mut self, a: usize, b: usize) {
+        self.cells.swap(a, b);
+    }
+
+    /// Per-element anchors, indexed by element id.
+    pub fn element_anchors(&self) -> Vec<[f32; 2]> {
+        let mut out = vec![[0.0; 2]; self.cells.len()];
+        for c in &self.cells {
+            out[c.id as usize] = c.anchor;
+        }
+        out
+    }
+
+    /// Replace the assignment (e.g. with an exact solution), keeping anchors.
+    pub fn set_assignment(&mut self, slot_to_elem: &[u32], elem_lab: &[[f32; D]]) {
+        let anchors = self.element_anchors();
+        self.cells = slot_to_elem
+            .iter()
+            .map(|&e| Cell {
+                lab: elem_lab[e as usize],
+                anchor: anchors[e as usize],
+                id: e,
+            })
+            .collect();
+    }
+
+    pub fn ids_into(&self, out: &mut Vec<u32>) {
+        out.clear();
+        out.par_extend(self.cells.par_iter().map(|c| c.id));
+    }
+
+    pub fn total_cost(&self, params: CostParams) -> f64 {
+        let k = params.distance_factor(self.grid);
+        let grid = self.grid;
+        let t = &self.target;
+        self.cells
+            .par_iter()
+            .enumerate()
+            .map(|(s, c)| cost(c.lab, c.anchor, t.lab[s], t.weight[s], grid.slot_pos(s), k, params.law) as f64)
+            .sum()
+    }
+
+    /// One parallel sweep over the disjoint pairs at a random offset.
+    pub fn round(&mut self, params: CostParams, opts: RoundOpts) -> RoundStats {
+        let offset = Offset::random(&mut self.rng, self.grid, opts.max_radius);
+        let seed = self.rng.gen();
+        self.round_with(params, offset, opts, seed)
+    }
+
+    pub fn round_with(&mut self, params: CostParams, o: Offset, opts: RoundOpts, seed: u32) -> RoundStats {
+        match params.law {
+            DistanceLaw::Quadratic => self.round_impl::<false>(params, o, opts, seed),
+            DistanceLaw::Quartic => self.round_impl::<true>(params, o, opts, seed),
+        }
+    }
+
+    fn round_impl<const QUARTIC: bool>(
+        &mut self,
+        params: CostParams,
+        o: Offset,
+        opts: RoundOpts,
+        seed: u32,
+    ) -> RoundStats {
+        let k = params.distance_factor(self.grid);
+        let w = self.grid.width as i32;
+        let h = self.grid.height as i32;
+        let packed = &self.packed;
+        let temperature = opts.temperature;
+        let min_gain = opts.min_gain;
+        let cells = SyncPtr(self.cells.as_mut_ptr());
+        let cells = &cells;
+
+        (0..h)
+            .into_par_iter()
+            .map(|y| {
+                let mut st = RoundStats::default();
+                let ny = y + o.dy;
+                if ny < 0 || ny >= h || (o.dx == 0 && !o.is_first(0, y)) {
+                    return st;
+                }
+                for x in 0..w {
+                    let nx = x + o.dx;
+                    if nx < 0 || nx >= w || (o.dx != 0 && !o.is_first(x, y)) {
+                        continue;
+                    }
+                    let a = (y * w + x) as usize;
+                    let b = (ny * w + nx) as usize;
+                    // SAFETY: `Offset` pairs are disjoint and a != b, so no other
+                    // task touches either cell during this round.
+                    let (ca, cb) = unsafe { (&mut *cells.0.add(a), &mut *cells.0.add(b)) };
+                    let pa = [x as f32 + 0.5, y as f32 + 0.5];
+                    let pb = [nx as f32 + 0.5, ny as f32 + 0.5];
+                    let SlotLook { lab: ta, w: wa } = packed[a];
+                    let SlotLook { lab: tb, w: wb } = packed[b];
+                    let before = cost_raw::<D, QUARTIC>(ca.lab, ca.anchor, ta, wa, pa, k)
+                        + cost_raw::<D, QUARTIC>(cb.lab, cb.anchor, tb, wb, pb, k);
+                    let after = cost_raw::<D, QUARTIC>(ca.lab, ca.anchor, tb, wb, pb, k)
+                        + cost_raw::<D, QUARTIC>(cb.lab, cb.anchor, ta, wa, pa, k);
+                    st.attempted += 1;
+                    let delta = after - before;
+                    if delta < -min_gain
+                        || (temperature > 0.0 && delta < temperature * exp_sample(a as u32, seed))
+                    {
+                        std::mem::swap(ca, cb);
+                        st.accepted += 1;
+                        st.delta += delta as f64;
+                    }
+                }
+                st
+            })
+            .reduce(RoundStats::default, RoundStats::merge)
+    }
+
+    /// Tests a whole round at a random offset but applies only the `limit`
+    /// most improving swaps, so a slowed-down solve fixes the worst mismatches
+    /// first. Pairs of one round are disjoint, so any subset is valid.
+    pub fn best_swaps(&mut self, params: CostParams, opts: RoundOpts, limit: usize) -> RoundStats {
+        match params.law {
+            DistanceLaw::Quadratic => self.best_swaps_impl::<false>(params, opts, limit),
+            DistanceLaw::Quartic => self.best_swaps_impl::<true>(params, opts, limit),
+        }
+    }
+
+    fn best_swaps_impl<const QUARTIC: bool>(
+        &mut self,
+        params: CostParams,
+        opts: RoundOpts,
+        limit: usize,
+    ) -> RoundStats {
+        let o = Offset::random(&mut self.rng, self.grid, opts.max_radius);
+        let k = params.distance_factor(self.grid);
+        let (w, h) = (self.grid.width as i32, self.grid.height as i32);
+        let (cells, packed) = (&self.cells, &self.packed);
+        let rows: Vec<(u64, Vec<Candidate>)> = (0..h)
+            .into_par_iter()
+            .map(|y| {
+                let mut found = Vec::new();
+                let mut attempted = 0u64;
+                let ny = y + o.dy;
+                if ny < 0 || ny >= h || (o.dx == 0 && !o.is_first(0, y)) {
+                    return (0, found);
+                }
+                for x in 0..w {
+                    let nx = x + o.dx;
+                    if nx < 0 || nx >= w || (o.dx != 0 && !o.is_first(x, y)) {
+                        continue;
+                    }
+                    let (a, b) = ((y * w + x) as usize, (ny * w + nx) as usize);
+                    let (ca, cb) = (&cells[a], &cells[b]);
+                    let pa = [x as f32 + 0.5, y as f32 + 0.5];
+                    let pb = [nx as f32 + 0.5, ny as f32 + 0.5];
+                    let SlotLook { lab: ta, w: wa } = packed[a];
+                    let SlotLook { lab: tb, w: wb } = packed[b];
+                    let before = cost_raw::<D, QUARTIC>(ca.lab, ca.anchor, ta, wa, pa, k)
+                        + cost_raw::<D, QUARTIC>(cb.lab, cb.anchor, tb, wb, pb, k);
+                    let after = cost_raw::<D, QUARTIC>(ca.lab, ca.anchor, tb, wb, pb, k)
+                        + cost_raw::<D, QUARTIC>(cb.lab, cb.anchor, ta, wa, pa, k);
+                    attempted += 1;
+                    if after - before < -opts.min_gain {
+                        found.push((after - before, a as u32, b as u32));
+                    }
+                }
+                (attempted, found)
+            })
+            .collect();
+        let attempted = rows.iter().map(|r| r.0).sum();
+        let mut found: Vec<Candidate> = rows.into_iter().flat_map(|r| r.1).collect();
+        if found.len() > limit {
+            found.select_nth_unstable_by(limit, |x, y| x.0.total_cmp(&y.0));
+            found.truncate(limit);
+        }
+        let mut st = RoundStats {
+            attempted,
+            ..Default::default()
+        };
+        for &(delta, a, b) in &found {
+            self.cells.swap(a as usize, b as usize);
+            st.accepted += 1;
+            st.delta += delta as f64;
+        }
+        st
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hungarian;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    #[test]
+    fn offsets_pair_disjointly() {
+        let grid = Grid::new(13, 9);
+        let mut rng = SmallRng::seed_from_u64(1);
+        for _ in 0..2000 {
+            let radius = [0, 3][rng.gen_range(0..2)];
+            let o = Offset::random(&mut rng, grid, radius);
+            let mut seen = vec![false; grid.len()];
+            for y in 0..9 {
+                for x in 0..13 {
+                    let (nx, ny) = (x + o.dx, y + o.dy);
+                    if !o.is_first(x, y) || nx < 0 || nx >= 13 || ny < 0 || ny >= 9 {
+                        continue;
+                    }
+                    for s in [(y * 13 + x) as usize, (ny * 13 + nx) as usize] {
+                        assert!(!seen[s], "slot {s} paired twice for {o:?}");
+                        seen[s] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn random_problem(grid: Grid, seed: u64) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let n = grid.len();
+        let a = (0..n)
+            .map(|_| [rng.gen(), rng.gen::<f32>() - 0.5, rng.gen::<f32>() - 0.5])
+            .collect();
+        let b = (0..n)
+            .map(|_| [rng.gen(), rng.gen::<f32>() - 0.5, rng.gen::<f32>() - 0.5])
+            .collect();
+        (a, b)
+    }
+
+    #[test]
+    fn conserves_elements_and_lowers_cost() {
+        let grid = Grid::new(40, 30);
+        let (lab, tgt) = random_problem(grid, 3);
+        let p = CostParams::default();
+        let mut s = SwapSolver::new(grid, &lab, Target::uniform(tgt));
+        let start = s.total_cost(p);
+        let mut tracked = start;
+        for _ in 0..500 {
+            tracked += s.round(p, RoundOpts::default()).delta;
+        }
+        let end = s.total_cost(p);
+        assert!(end < start * 0.8, "start {start} end {end}");
+        assert!((tracked - end).abs() < 1e-2 * start);
+
+        let mut ids = Vec::new();
+        s.ids_into(&mut ids);
+        ids.sort();
+        assert_eq!(ids, (0..grid.len() as u32).collect::<Vec<_>>());
+        for c in s.cells() {
+            assert_eq!(c.lab, lab[c.id as usize], "colour travels with its element");
+        }
+    }
+
+    #[test]
+    fn best_swaps_and_radius_limit_the_round() {
+        let grid = Grid::new(64, 64);
+        let (lab, tgt) = random_problem(grid, 4);
+        let p = CostParams::default();
+        let mut s = SwapSolver::new(grid, &lab, Target::uniform(tgt));
+        let before = s.total_cost(p);
+        let st = s.best_swaps(p, RoundOpts::default(), 7);
+        assert!(st.accepted <= 7 && st.attempted > 7);
+        assert!((s.total_cost(p) - (before + st.delta)).abs() < 1e-3);
+
+        let mut rng = SmallRng::seed_from_u64(3);
+        for _ in 0..500 {
+            let o = Offset::random(&mut rng, grid, 5);
+            assert!(o.dx.abs() <= 5 && o.dy.abs() <= 5, "{o:?}");
+        }
+    }
+
+    #[test]
+    fn swaps_approach_exact_optimum() {
+        let grid = Grid::new(16, 16);
+        let (lab, tgt) = random_problem(grid, 9);
+        let tgt = Target::uniform(tgt);
+        let anc: Vec<_> = (0..grid.len()).map(|i| grid.slot_pos(i)).collect();
+        for (law, distance_weight) in [(DistanceLaw::Quadratic, 2.0), (DistanceLaw::Quartic, 8.0)] {
+            let p = CostParams {
+                distance_weight,
+                law,
+                ..Default::default()
+            };
+            let mut s = SwapSolver::new(grid, &lab, tgt.clone());
+            let start_mean = s.total_cost(p) as f32 / grid.len() as f32;
+            for r in 0..3000 {
+                let temperature = if law == DistanceLaw::Quartic && r < 1000 {
+                    start_mean * 0.2 * (1e-3f32).powf(r as f32 / 1000.0)
+                } else {
+                    0.0
+                };
+                s.round(p, RoundOpts { temperature, ..Default::default() });
+            }
+            let exact = hungarian::solve(
+                grid,
+                &lab,
+                &anc,
+                &tgt,
+                p,
+                &AtomicUsize::new(0),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let mut e = SwapSolver::new(grid, &lab, tgt.clone());
+            e.set_assignment(&exact, &lab);
+            let (opt, got) = (e.total_cost(p), s.total_cost(p));
+            assert!(got >= opt - 1e-6);
+            // Quartic has steeper pairwise barriers on white noise, so allow slightly wider margin.
+            let tol = if law == DistanceLaw::Quartic { 1.35 } else { 1.25 };
+            assert!(got < opt * tol, "{law:?}: swap {got} vs exact {opt}");
+        }
+    }
+}
