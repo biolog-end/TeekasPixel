@@ -1,4 +1,4 @@
-<img src="crates/app/assets/icon.png" width="96" align="right" alt="иконка">
+<p align="center"><img src="crates/app/assets/icon.png" width="128" alt="иконка"></p>
 
 # TeekasPixel
 
