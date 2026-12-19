@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use crate::video::StderrTail;
+
 pub const FPS: f64 = 60.0;
 /// Frames queued for the encoder before new ones are dropped.
 const QUEUE: usize = 8;
@@ -18,6 +20,7 @@ pub struct Video {
     child: Option<Child>,
     tx: Option<SyncSender<(Vec<u8>, u32)>>,
     writer: Option<JoinHandle<std::io::Result<()>>>,
+    stderr: Option<StderrTail>,
     pub path: PathBuf,
     pub size: (u32, u32),
     /// Video frames written so far.
@@ -49,6 +52,7 @@ impl Video {
             _ => format!("ffmpeg: {e}"),
         })?;
         let mut stdin = child.stdin.take().expect("piped stdin");
+        let stderr = StderrTail::spawn(child.stderr.take().expect("piped stderr"));
         let (tx, rx) = sync_channel::<(Vec<u8>, u32)>(QUEUE);
         let writer = std::thread::spawn(move || {
             for (frame, repeat) in rx {
@@ -62,6 +66,7 @@ impl Video {
             child: Some(child),
             tx: Some(tx),
             writer: Some(writer),
+            stderr: Some(stderr),
             path: path.to_path_buf(),
             size: (width, height),
             frames: 0,
@@ -102,15 +107,11 @@ impl Video {
     pub fn finish(mut self) -> Result<PathBuf, String> {
         drop(self.tx.take());
         let written = self.writer.take().expect("writer").join().expect("video writer panicked");
-        let out = self
-            .child
-            .take()
-            .expect("child")
-            .wait_with_output()
-            .map_err(|e| format!("ffmpeg: {e}"))?;
-        written.map_err(|e| format!("ffmpeg stopped taking frames: {e}; {}", String::from_utf8_lossy(&out.stderr).trim()))?;
-        if !out.status.success() {
-            return Err(format!("ffmpeg failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        let status = self.child.take().expect("child").wait().map_err(|e| format!("ffmpeg: {e}"))?;
+        let err = self.stderr.take().map(StderrTail::finish).unwrap_or_default();
+        written.map_err(|e| format!("ffmpeg stopped taking frames: {e}; {err}"))?;
+        if !status.success() {
+            return Err(format!("ffmpeg failed: {err}"));
         }
         Ok(self.path.clone())
     }

@@ -5,9 +5,9 @@
 //! mailbox, so latency never builds up even when the solver or UI is slower
 //! than the video stream.
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -147,6 +147,24 @@ fn parse_dshow_video_devices(stderr: &str) -> Vec<String> {
 /// Reads video dimensions and frame rate via `ffprobe`, accounting for rotation.
 pub fn probe_video(path: &Path) -> Result<VideoInfo, String> {
     let mut cmd = Command::new("ffprobe");
+    cmd.arg(path);
+    ffprobe(cmd, &path.display().to_string())
+}
+
+/// Native frame size of a capture device. Opens the camera for a moment.
+pub fn probe_camera(name: &str) -> Result<VideoInfo, String> {
+    let mut cmd = Command::new("ffprobe");
+    #[cfg(windows)]
+    cmd.args(["-f", "dshow", "-i", &format!("video={name}")]);
+    #[cfg(target_os = "linux")]
+    cmd.args(["-f", "v4l2", "-i", name]);
+    #[cfg(target_os = "macos")]
+    cmd.args(["-f", "avfoundation", "-i", name]);
+    ffprobe(cmd, name)
+}
+
+/// Runs `cmd` (ffprobe with its input already set) for the first video stream.
+fn ffprobe(mut cmd: Command, what: &str) -> Result<VideoInfo, String> {
     cmd.args([
         "-v",
         "error",
@@ -159,7 +177,6 @@ pub fn probe_video(path: &Path) -> Result<VideoInfo, String> {
         "-of",
         "default=noprint_wrappers=1",
     ])
-    .arg(path)
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
@@ -174,14 +191,14 @@ pub fn probe_video(path: &Path) -> Result<VideoInfo, String> {
         let err = String::from_utf8_lossy(&out.stderr);
         let msg = err.trim();
         return Err(if msg.is_empty() {
-            format!("{}: could not probe video", path.display())
+            format!("{what}: could not probe video")
         } else {
-            format!("{}: {msg}", path.display())
+            format!("{what}: {msg}")
         });
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     parse_ffprobe_info(&stdout)
-        .ok_or_else(|| format!("{}: no video stream found", path.display()))
+        .ok_or_else(|| format!("{what}: no video stream found"))
 }
 
 fn parse_rate(s: &str) -> Option<f32> {
@@ -231,6 +248,50 @@ fn parse_ffprobe_info(stdout: &str) -> Option<VideoInfo> {
         fps,
     })
 }
+
+/// Lines of a child's stderr kept for error messages.
+const STDERR_TAIL_LINES: usize = 4;
+
+/// Reads a child's stderr on its own thread so a chatty process (or a camera
+/// driver logging into it) can never fill the pipe and stall.
+pub struct StderrTail {
+    lines: Arc<Mutex<std::collections::VecDeque<String>>>,
+    handle: JoinHandle<()>,
+}
+
+impl StderrTail {
+    pub fn spawn(stderr: ChildStderr) -> Self {
+        let lines = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let sink = lines.clone();
+        let handle = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut buf = Vec::new();
+            while matches!(reader.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+                let line = String::from_utf8_lossy(&buf).trim().to_string();
+                buf.clear();
+                if line.is_empty() {
+                    continue;
+                }
+                let mut q = sink.lock().unwrap();
+                if q.len() == STDERR_TAIL_LINES {
+                    q.pop_front();
+                }
+                q.push_back(line);
+            }
+        });
+        Self { lines, handle }
+    }
+
+    /// Waits for the stream to close and returns its last lines.
+    pub fn finish(self) -> String {
+        let _ = self.handle.join();
+        let lines = self.lines.lock().unwrap();
+        lines.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// Result of starting a live stream: the stream and its first frame.
+pub type Started = Result<(LiveTarget, PreparedFrame), String>;
 
 struct Shared {
     latest: Mutex<Option<PreparedFrame>>,
@@ -355,18 +416,25 @@ impl LiveTarget {
             .store(importance.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
-    /// Re-spawns the stream from frame 0 (e.g. when recording a file morph or
-    /// toggling loop/mirror).
-    pub fn restart(&self, opts: LiveOptions) -> Result<(Self, PreparedFrame), String> {
+    /// Starts the same stream again from frame 0 with `opts` on a background
+    /// thread; ffmpeg can take seconds to deliver the first frame.
+    pub fn restart(&self, opts: LiveOptions) -> mpsc::Receiver<Started> {
+        let (source, grid, zones, fps) = (self.source.clone(), self.grid, self.zones, self.fps);
         let importance = f32::from_bits(self.shared.importance_bits.load(Ordering::Relaxed));
-        Self::start(
-            self.source.clone(),
-            self.grid,
-            self.zones,
-            self.fps,
-            importance,
-            opts,
-        )
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Self::start(source, grid, zones, fps, importance, opts));
+        });
+        rx
+    }
+
+    /// `opts` with the settings this stream was actually started with.
+    pub fn options_in_effect(&self, opts: LiveOptions) -> LiveOptions {
+        LiveOptions {
+            looping: self.looping,
+            mirror: self.mirror,
+            ..opts
+        }
     }
 
     pub fn needs_restart(&self, opts: LiveOptions) -> bool {
@@ -413,22 +481,23 @@ fn spawn_ffmpeg(
         LiveSource::Camera(name) => {
             #[cfg(windows)]
             {
-                cmd.args(["-f", "dshow", "-rtbufsize", "64M", "-i", &format!("video={name}")]);
+                cmd.args(["-f", "dshow", "-rtbufsize", "64M", "-fflags", "nobuffer", "-flags", "low_delay"]);
+                cmd.args(["-i", &format!("video={name}")]);
             }
             #[cfg(target_os = "linux")]
             {
-                cmd.args(["-f", "v4l2", "-i", name]);
+                cmd.args(["-f", "v4l2", "-fflags", "nobuffer", "-flags", "low_delay", "-i", name]);
             }
             #[cfg(target_os = "macos")]
             {
-                cmd.args(["-f", "avfoundation", "-i", name]);
+                cmd.args(["-f", "avfoundation", "-fflags", "nobuffer", "-flags", "low_delay", "-i", name]);
             }
             let vf = if mirror {
                 format!("hflip,{scale_crop}")
             } else {
                 scale_crop
             };
-            cmd.args(["-vf", &vf, "-fflags", "nobuffer", "-flags", "low_delay"]);
+            cmd.args(["-vf", &vf]);
         }
     }
     cmd.args(["-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
@@ -447,7 +516,7 @@ fn spawn_ffmpeg(
 #[allow(clippy::too_many_arguments)]
 fn reader_loop(
     mut stdout: std::process::ChildStdout,
-    mut stderr: std::process::ChildStderr,
+    stderr: ChildStderr,
     grid: Grid,
     zones: u32,
     fps: f32,
@@ -460,6 +529,7 @@ fn reader_loop(
     let mut lab_buf: Vec<[f32; 3]> = Vec::with_capacity(frame_bytes / 3);
     let mut first_tx = Some(first_tx);
     let mut next_due = Instant::now();
+    let mut stderr = Some(StderrTail::spawn(stderr));
 
     loop {
         if shared.stop.load(Ordering::Relaxed) {
@@ -494,8 +564,7 @@ fn reader_loop(
             if shared.stop.load(Ordering::Relaxed) {
                 break;
             }
-            let mut err_text = String::new();
-            let _ = stderr.read_to_string(&mut err_text);
+            let err_text = stderr.take().map(StderrTail::finish).unwrap_or_default();
             let msg = err_text.trim();
             if let Some(tx) = first_tx.take() {
                 let err = if msg.is_empty() {
@@ -538,13 +607,7 @@ fn prepare_frame(
 ) -> PreparedFrame {
     color::rgb24_to_oklab_into(raw, lab_buf);
     let (looks, mean) = if zones == 1 {
-        let mut looks = Vec::with_capacity(lab_buf.len() * 3);
-        for &[l, a, b] in lab_buf.iter() {
-            looks.push(l);
-            looks.push(a);
-            looks.push(b);
-        }
-        (looks, lab_buf.clone())
+        (lab_buf.as_flattened().to_vec(), lab_buf.clone())
     } else {
         let looks = tiles::slot_looks(grid, zones, lab_buf);
         let mean = tiles::mean_colours(&looks, zones);
@@ -584,6 +647,27 @@ I2026-12-06 [INFO] [VCAMDS] ffmpeg.exe
         let info = parse_ffprobe_info(sample).expect("parsed");
         assert_eq!((info.width, info.height), (1080, 1920));
         assert!((info.fps - 29.97).abs() < 0.01);
+    }
+
+    /// ffmpeg at debug level writes far more to stderr than a pipe holds; it
+    /// would stall while stdout is being read unless stderr is drained.
+    #[test]
+    fn chatty_stderr_never_stalls_stdout() {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-v", "debug", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=30:duration=2"])
+            .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        no_window(&mut cmd);
+        let mut child = cmd.spawn().expect("ffmpeg should be installed");
+        let tail = StderrTail::spawn(child.stderr.take().unwrap());
+        let mut out = Vec::new();
+        child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(out.len(), 64 * 48 * 3 * 60);
+        let text = tail.finish();
+        assert!(!text.is_empty() && text.lines().count() <= STDERR_TAIL_LINES, "{text}");
     }
 
     #[test]
@@ -639,6 +723,21 @@ I2026-12-06 [INFO] [VCAMDS] ffmpeg.exe
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(second.is_some(), "should receive subsequent frames");
+
+        let changed = LiveOptions {
+            looping: false,
+            ..LiveOptions::default()
+        };
+        assert!(live.needs_restart(changed));
+        let (restarted, first) = live
+            .restart(changed)
+            .recv_timeout(Duration::from_secs(10))
+            .expect("restart answers")
+            .expect("restart succeeds");
+        assert_eq!(first.looks.len(), grid.len() * 3);
+        assert!(!restarted.needs_restart(changed));
+        assert_eq!(live.options_in_effect(changed), LiveOptions::default());
+        drop(restarted);
         drop(live);
         let _ = std::fs::remove_file(&path);
     }

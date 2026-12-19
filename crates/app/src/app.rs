@@ -1,11 +1,12 @@
 use std::sync::mpsc::Receiver;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use teekas_pixel_core::{DistanceLaw, EngineParams, Mode};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::Window;
 
@@ -81,6 +82,15 @@ enum Action {
     Record(bool),
 }
 
+/// The pictures a session was built from, restored when a rebuild fails.
+struct Applied {
+    source: Picture,
+    target: Picture,
+    folder_count: usize,
+}
+
+type Built = Result<Session, String>;
+
 /// Mouse input over the canvas during one frame, in egui points.
 #[derive(Default)]
 struct CameraInput {
@@ -102,8 +112,13 @@ pub struct App {
     c: Controls,
     session: Option<Session>,
     sent_params: EngineParams,
-    /// Session being prepared off the UI thread, with the params it starts with.
-    building: Option<(EngineParams, Receiver<Result<Session, String>>)>,
+    /// Session being prepared off the UI thread, with the params and
+    /// pictures it starts with.
+    building: Option<(EngineParams, Applied, Receiver<Built>)>,
+    /// Another rebuild was asked for while one was running.
+    rebuild_queued: bool,
+    /// What the current session shows.
+    applied: Option<Applied>,
     dialog: Option<(DialogTarget, Receiver<crate::dialog::Picked>)>,
     /// Detected video capture devices, populated in the background.
     cameras: Vec<String>,
@@ -120,7 +135,9 @@ pub struct App {
     message: Option<(String, bool)>,
     recording: Option<Recorder>,
     /// A stopped recording that ffmpeg is still writing out.
-    video_done: Option<Receiver<Result<std::path::PathBuf, String>>>,
+    video_done: Option<Receiver<Result<PathBuf, String>>>,
+    /// A saved picture still being encoded.
+    png_done: Option<Receiver<Result<PathBuf, String>>>,
     last_frame: Instant,
     fps: f32,
 }
@@ -183,8 +200,14 @@ impl ApplicationHandler for Handler {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(Ok(app)) = &self.app {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(Ok(app)) = &self.app else { return };
+        if app.window.is_minimized() == Some(true) {
+            // Nothing is presented while minimized, so vsync no longer paces
+            // the loop: check back now and then instead of spinning.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(100)));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
             app.window.request_redraw();
         }
     }
@@ -258,6 +281,8 @@ impl App {
             c,
             session: None,
             building: None,
+            rebuild_queued: false,
+            applied: None,
             dialog: None,
             cameras: Vec::new(),
             cameras_rx: None,
@@ -268,6 +293,7 @@ impl App {
             message: None,
             recording: None,
             video_done: None,
+            png_done: None,
             last_frame: Instant::now(),
             fps: 0.0,
         };
@@ -301,10 +327,22 @@ impl App {
         tr(self.c.ru, en, ru)
     }
 
-    /// Starts preparing a new session; large grids take seconds to load.
+    /// Starts preparing a new session; large grids take seconds to load. The
+    /// old one stays on screen meanwhile, its solver paused.
     fn rebuild(&mut self) {
-        // Drop the old solver first so its threads stop before new ones start.
-        self.session = None;
+        if self.building.is_some() {
+            self.rebuild_queued = true;
+            return;
+        }
+        if self.session.as_ref().is_some_and(Session::is_live) {
+            // Its stream may hold the camera the new session opens.
+            self.session = None;
+        } else if let Some(s) = &self.session {
+            s.engine.set_params(EngineParams {
+                paused: true,
+                ..self.sent_params
+            });
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let (device, queue, format) = (self.device.clone(), self.queue.clone(), self.surface_format);
         let (source, target) = (self.c.source.clone(), self.c.target.clone());
@@ -330,7 +368,12 @@ impl App {
             );
             let _ = tx.send(s);
         });
-        self.building = Some((params, rx));
+        let applied = Applied {
+            source: self.c.source.clone(),
+            target: self.c.target.clone(),
+            folder_count: self.folder_count,
+        };
+        self.building = Some((params, applied, rx));
     }
 
     fn scan_cameras(&mut self, pick_when_ready: bool) {
@@ -377,26 +420,41 @@ impl App {
     }
 
     fn poll_build(&mut self) {
-        let Some((params, rx)) = &self.building else {
+        let Some((_, _, rx)) = &self.building else {
             return;
         };
-        let params = *params;
-        match rx.try_recv() {
-            Ok(Ok(s)) => {
-                self.building = None;
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(self.t("Loading failed", "Загрузка не удалась").into()),
+        };
+        let (params, applied, _) = self.building.take().expect("checked above");
+        if std::mem::take(&mut self.rebuild_queued) {
+            self.rebuild();
+            return;
+        }
+        match result {
+            Ok(s) => {
                 self.message = (s.skipped > 0).then(|| {
                     let text = tr(self.c.ru, "pictures could not be read and were skipped", "картинок не прочитано, пропущены");
                     (format!("{} {text}", s.skipped), true)
                 });
+                self.target_aspect = Some(s.aspect);
                 self.session = Some(s);
                 self.sent_params = params;
+                self.applied = Some(applied);
             }
-            Ok(Err(e)) => {
-                self.building = None;
+            Err(e) => {
                 self.message = Some((e, true));
+                // Back to the pictures still on screen.
+                if let (Some(s), Some(a)) = (&self.session, &self.applied) {
+                    self.c.source = a.source.clone();
+                    self.c.target = a.target.clone();
+                    self.folder_count = a.folder_count;
+                    self.target_aspect = Some(s.aspect);
+                    s.engine.set_params(self.sent_params);
+                }
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.building = None,
         }
     }
 
@@ -461,7 +519,8 @@ impl App {
                         let was_live = self.c.target.is_live();
                         let now_live = picture.is_live();
                         self.c.target = picture;
-                        self.target_aspect = self.c.target.aspect().ok();
+                        // A video's aspect comes from ffprobe; the build reports it.
+                        self.target_aspect = if now_live { None } else { self.c.target.aspect().ok() };
                         if now_live {
                             self.c.engine.mode = Mode::Swap;
                             self.c.live.paused = false;
@@ -530,18 +589,15 @@ impl App {
                 };
                 let dir = output_dir();
                 let path = dir.join(format!("teekas_pixel_{}.png", timestamp()));
-                self.message = Some(
-                    match std::fs::create_dir_all(&dir)
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let saved = std::fs::create_dir_all(&dir)
                         .map_err(|e| e.to_string())
                         .and_then(|_| img.save(&path).map_err(|e| e.to_string()))
-                    {
-                        Ok(()) => (
-                            format!("{} {}", self.t("Saved", "Сохранено:"), path.display()),
-                            false,
-                        ),
-                        Err(e) => (e, true),
-                    },
-                );
+                        .map(|_| path);
+                    let _ = tx.send(saved);
+                });
+                self.png_done = Some(rx);
             }
         }
     }
@@ -566,6 +622,17 @@ impl App {
             self.video_done = None;
             self.message = Some(match result {
                 Ok(path) => (format!("{} {}", self.t("Video saved:", "Видео сохранено:"), path.display()), false),
+                Err(e) => (e, true),
+            });
+        }
+    }
+
+    fn poll_png(&mut self) {
+        let Some(rx) = &self.png_done else { return };
+        if let Ok(result) = rx.try_recv() {
+            self.png_done = None;
+            self.message = Some(match result {
+                Ok(path) => (format!("{} {}", self.t("Saved", "Сохранено:"), path.display()), false),
                 Err(e) => (e, true),
             });
         }
@@ -611,6 +678,7 @@ impl App {
         self.poll_cameras();
         self.poll_build();
         self.poll_video();
+        self.poll_png();
         if let Some(r) = &mut self.recording {
             r.collect(&self.device, false);
         }
@@ -665,15 +733,23 @@ impl App {
         for a in actions {
             self.apply(a);
         }
+        // Changes that restart the solve wait while a slider is being dragged,
+        // or every frame of the drag would start it over.
+        let dragging = self.egui_ctx.input(|i| i.pointer.any_down());
         if let Some(s) = &mut self.session {
-            if self.c.engine != self.sent_params {
+            let restarts = self.c.engine.cost != self.sent_params.cost;
+            if self.building.is_none() && self.c.engine != self.sent_params && !(dragging && restarts) {
                 s.engine.set_params(self.c.engine);
                 self.sent_params = self.c.engine;
             }
-            s.set_importance(self.c.importance);
-            if let Err(e) = s.set_live_options(self.c.live) {
+            if !dragging {
+                s.set_importance(self.c.importance);
+            }
+            if let Some((e, kept)) = s.take_live_failure() {
+                self.c.live = kept;
                 self.message = Some((e, true));
             }
+            s.set_live_options(self.c.live);
             if let Some(e) = s.live_error() {
                 if self.message.as_ref().is_none_or(|(m, _)| m != &e) {
                     self.message = Some((e, true));
@@ -1278,7 +1354,9 @@ impl App {
                     if self.exact_samples.last().is_some_and(|l| l.0 > elapsed) {
                         self.exact_samples.clear();
                     }
-                    self.exact_samples.push((elapsed, done));
+                    if self.exact_samples.last().is_none_or(|l| elapsed - l.0 >= 0.25) {
+                        self.exact_samples.push((elapsed, done));
+                    }
                     let left = match eta_secs(&self.exact_samples) {
                         Some(left) => human_duration(left, ru),
                         None => human_duration((exact_estimate_secs(n, dim) - elapsed).max(0.0), ru),
@@ -1464,7 +1542,10 @@ impl App {
                     );
                 });
                 ui.horizontal(|ui| {
-                    if ui.button(tr(ru, "Save PNG", "Сохранить PNG")).clicked() {
+                    if ui
+                        .add_enabled(self.png_done.is_none(), egui::Button::new(tr(ru, "Save PNG", "Сохранить PNG")))
+                        .clicked()
+                    {
                         actions.push(Action::Save);
                     }
                     if ui.button(tr(ru, "Reset camera", "Сбросить камеру")).clicked() {
@@ -1479,7 +1560,7 @@ impl App {
                             actions.push(Action::Record(false));
                         }
                     } else {
-                        let ready = self.session.is_some() && self.video_done.is_none();
+                        let ready = self.session.is_some() && self.video_done.is_none() && self.building.is_none();
                         let button = ui
                             .add_enabled(ready, egui::Button::new(tr(ru, "⏺ Record video", "⏺ Записать видео")))
                             .on_hover_text(tr(
@@ -1540,7 +1621,7 @@ fn eta_secs(samples: &[(f64, f64)]) -> Option<f64> {
     if r < 0.05 || t < 2.0 {
         return None;
     }
-    let &(t0, r0) = samples.iter().find(|s| s.0 >= t / 2.0)?;
+    let &(t0, r0) = samples.get(samples.partition_point(|s| s.0 < t / 2.0))?;
     if r0 <= 0.0 || r0 >= r {
         return None;
     }

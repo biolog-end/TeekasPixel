@@ -16,6 +16,12 @@ fn main() {
     let headless = args.iter().any(|a| a == "--headless");
     if headless {
         attach_console();
+    } else {
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            default_hook(info);
+            show_error(&info.to_string());
+        }));
     }
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("warn,wgpu_hal=off"),
@@ -28,8 +34,25 @@ fn main() {
     };
     if let Err(e) = result {
         eprintln!("Error: {e}");
+        if !headless {
+            show_error(&e);
+        }
         std::process::exit(1);
     }
+}
+
+/// The window app has no console in release builds, so errors that end it
+/// are shown in a message box.
+fn show_error(text: &str) {
+    #[cfg(windows)]
+    // SAFETY: plain Win32 call with valid, NUL-terminated strings.
+    unsafe {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        MessageBoxW(None, &HSTRING::from(text), w!("TeekasPixel"), MB_OK | MB_ICONERROR);
+    }
+    #[cfg(not(windows))]
+    let _ = text;
 }
 
 /// Release builds are GUI-subsystem; reattach to the launching console so

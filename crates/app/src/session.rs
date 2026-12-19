@@ -1,3 +1,4 @@
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 
 use teekas_pixel_core::importance::contrast_weights;
@@ -6,7 +7,7 @@ use teekas_pixel_core::{color, Engine, EngineParams, Grid, Mode, Target};
 use crate::images::Picture;
 use crate::sim::{Looks, Sim};
 use crate::tiles::{self, GridBy, TileOptions};
-use crate::video::{self, LiveOptions, LiveSource, LiveTarget, PreparedFrame};
+use crate::video::{self, LiveOptions, LiveSource, LiveTarget, PreparedFrame, Started};
 
 pub const MAX_SIDE: u32 = 4096;
 /// Tile grids are capped lower: the target is sampled per zone, and a million
@@ -44,12 +45,14 @@ enum Prepared {
 }
 
 fn chunk<const D: usize>(flat: &[f32]) -> Vec<[f32; D]> {
-    flat.chunks_exact(D).map(|c| c.try_into().unwrap()).collect()
+    flat.as_chunks::<D>().0.to_vec()
 }
 
 /// One running rearrangement: elements on the GPU, solver on the CPU.
 pub struct Session {
     pub grid: Grid,
+    /// Width / height of the target picture.
+    pub aspect: f32,
     pub sim: Sim,
     pub engine: Engine,
     /// Floats per look.
@@ -74,6 +77,10 @@ pub struct Session {
     /// Active video file or webcam stream when target B is dynamic.
     live: Option<LiveTarget>,
     live_opts: LiveOptions,
+    /// The stream being restarted in the background, with the options it gets.
+    restarting: Option<(LiveOptions, Receiver<Started>)>,
+    /// A failed restart: the error and the options still in effect.
+    live_failure: Option<(String, LiveOptions)>,
 }
 
 impl Session {
@@ -115,7 +122,7 @@ impl Session {
                 (info.aspect(), Some((LiveSource::File(path.clone()), info.fps)))
             }
             Picture::Camera(name) => (
-                video::DEFAULT_CAMERA_ASPECT,
+                video::probe_camera(name).map_or(video::DEFAULT_CAMERA_ASPECT, |i| i.aspect()),
                 Some((LiveSource::Camera(name.clone()), 30.0)),
             ),
             _ => (target.aspect()?, None),
@@ -196,6 +203,7 @@ impl Session {
         ));
         Ok(Self {
             grid,
+            aspect,
             sim,
             engine,
             dim,
@@ -211,6 +219,8 @@ impl Session {
             skipped,
             live,
             live_opts,
+            restarting: None,
+            live_failure: None,
         })
     }
 
@@ -231,37 +241,73 @@ impl Session {
         self.live.as_ref().and_then(LiveTarget::error)
     }
 
-    pub fn set_live_options(&mut self, opts: LiveOptions) -> Result<(), String> {
+    /// Applies loop / mirror by restarting the stream in the background; the
+    /// old stream keeps playing until the new one delivers its first frame.
+    pub fn set_live_options(&mut self, opts: LiveOptions) {
         if opts == self.live_opts {
-            return Ok(());
+            return;
         }
         self.live_opts = opts;
-        let Some(live) = &self.live else {
-            return Ok(());
-        };
+        let Some(live) = &self.live else { return };
         if live.needs_restart(opts) {
-            let mut effective = opts;
-            effective.paused = opts.paused || !self.heading_to_target;
-            let (restarted, first) = live.restart(effective)?;
-            self.live = Some(restarted);
-            if self.heading_to_target {
-                self.target_looks = first.looks;
-                self.target_mean = first.mean;
-                with_dim!(self.dim, D => self.engine.retarget_live(Target {
-                    lab: chunk::<D>(&self.target_looks),
-                    weight: first.weight,
-                }));
+            let pending_differs = self
+                .restarting
+                .as_ref()
+                .is_none_or(|(o, _)| o.looping != opts.looping || o.mirror != opts.mirror);
+            if pending_differs {
+                let effective = LiveOptions {
+                    paused: opts.paused || !self.heading_to_target,
+                    ..opts
+                };
+                self.restarting = Some((opts, live.restart(effective)));
             }
         } else {
+            self.restarting = None;
+        }
+        if let Some(live) = &self.live {
             live.set_paused(opts.paused || !self.heading_to_target);
             live.set_speed(opts.speed);
         }
-        Ok(())
+    }
+
+    /// A restart that failed since the last call: the error and the options
+    /// that are still in effect.
+    pub fn take_live_failure(&mut self) -> Option<(String, LiveOptions)> {
+        self.live_failure.take()
+    }
+
+    fn poll_restart(&mut self) {
+        let Some((_, rx)) = &self.restarting else { return };
+        match rx.try_recv() {
+            Ok(Ok((live, first))) => {
+                self.restarting = None;
+                live.set_paused(self.live_opts.paused || !self.heading_to_target);
+                live.set_speed(self.live_opts.speed);
+                self.live = Some(live);
+                self.target_looks = first.looks;
+                self.target_mean = first.mean;
+                if self.heading_to_target {
+                    with_dim!(self.dim, D => self.engine.retarget_live(Target {
+                        lab: chunk::<D>(&self.target_looks),
+                        weight: first.weight,
+                    }));
+                }
+            }
+            Ok(Err(e)) => {
+                self.restarting = None;
+                let kept = self.live.as_ref().map_or(self.live_opts, |l| l.options_in_effect(self.live_opts));
+                self.live_opts = kept;
+                self.live_failure = Some((e, kept));
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.restarting = None,
+        }
     }
 
     /// Feeds the latest live video/camera frame (if any) into the solver, and
     /// uploads the solver's latest assignment if it changed.
     pub fn sync(&mut self) -> bool {
+        self.poll_restart();
         if self.heading_to_target {
             if let Some(frame) = self.live.as_ref().and_then(LiveTarget::take_latest) {
                 self.target_looks = frame.looks;
@@ -336,11 +382,8 @@ impl Session {
         self.sim.reset_to_identity();
         if let Some(live) = &self.live {
             if !live.is_camera() {
-                if let Ok((restarted, first)) = live.restart(self.live_opts) {
-                    self.live = Some(restarted);
-                    self.target_looks = first.looks;
-                    self.target_mean = first.mean;
-                }
+                // Its first frame retargets the new engine once it arrives.
+                self.restarting = Some((self.live_opts, live.restart(self.live_opts)));
             } else {
                 live.set_paused(self.live_opts.paused);
             }

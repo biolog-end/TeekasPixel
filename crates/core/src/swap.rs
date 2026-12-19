@@ -443,7 +443,7 @@ mod tests {
             for y in 0..9 {
                 for x in 0..13 {
                     let (nx, ny) = (x + o.dx, y + o.dy);
-                    if !o.is_first(x, y) || nx < 0 || nx >= 13 || ny < 0 || ny >= 9 {
+                    if !o.is_first(x, y) || !(0..13).contains(&nx) || !(0..9).contains(&ny) {
                         continue;
                     }
                     for s in [(y * 13 + x) as usize, (ny * 13 + nx) as usize] {
