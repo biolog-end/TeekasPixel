@@ -1,4 +1,4 @@
-//! Streaming video file and webcam targets decoded through ffmpeg.
+//! Streaming video files and webcams decoded through ffmpeg.
 //!
 //! Decoding, resizing and OKLab / importance conversion all happen on a
 //! background thread. Only the newest prepared frame is kept in a single-slot
@@ -66,40 +66,46 @@ pub enum LiveSource {
     Camera(String),
 }
 
-/// Ready-to-consume target frame prepared off the UI thread.
+/// Ready-to-consume frame prepared off the UI thread.
 pub struct PreparedFrame {
+    /// sRGB pixels, `zones × zones` per slot.
+    pub rgb: Vec<[u8; 3]>,
     pub looks: Vec<f32>,
-    pub mean: Vec<[f32; 3]>,
     pub weight: Vec<f32>,
 }
 
-fn no_window(cmd: &mut Command) {
+/// `ffmpeg` or `ffprobe`, without a console window popping up.
+pub fn tool(name: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(name);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    #[cfg(not(windows))]
-    let _ = cmd;
+    cmd
+}
+
+/// Why a `tool` did not start.
+pub fn start_error(name: &str, e: std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => format!("{name} not found: install ffmpeg and add it to PATH"),
+        _ => format!("{name}: {e}"),
+    }
 }
 
 /// Lists available video capture devices (DirectShow on Windows).
 pub fn list_cameras() -> Result<Vec<String>, String> {
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+        let out = tool("ffmpeg")
+            .args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        no_window(&mut cmd);
-        let out = cmd.output().map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                "ffmpeg not found: install it and add it to PATH".to_string()
-            }
-            _ => format!("ffmpeg: {e}"),
-        })?;
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| start_error("ffmpeg", e))?;
         let stderr = String::from_utf8_lossy(&out.stderr);
         Ok(parse_dshow_video_devices(&stderr))
     }
@@ -146,14 +152,14 @@ fn parse_dshow_video_devices(stderr: &str) -> Vec<String> {
 
 /// Reads video dimensions and frame rate via `ffprobe`, accounting for rotation.
 pub fn probe_video(path: &Path) -> Result<VideoInfo, String> {
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = tool("ffprobe");
     cmd.arg(path);
     ffprobe(cmd, &path.display().to_string())
 }
 
 /// Native frame size of a capture device. Opens the camera for a moment.
 pub fn probe_camera(name: &str) -> Result<VideoInfo, String> {
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = tool("ffprobe");
     #[cfg(windows)]
     cmd.args(["-f", "dshow", "-i", &format!("video={name}")]);
     #[cfg(target_os = "linux")]
@@ -180,13 +186,7 @@ fn ffprobe(mut cmd: Command, what: &str) -> Result<VideoInfo, String> {
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    no_window(&mut cmd);
-    let out = cmd.output().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            "ffprobe not found: install ffmpeg and add it to PATH".to_string()
-        }
-        _ => format!("ffprobe: {e}"),
-    })?;
+    let out = cmd.output().map_err(|e| start_error("ffprobe", e))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let msg = err.trim();
@@ -291,12 +291,13 @@ impl StderrTail {
 }
 
 /// Result of starting a live stream: the stream and its first frame.
-pub type Started = Result<(LiveTarget, PreparedFrame), String>;
+pub type Started = Result<(LiveStream, PreparedFrame), String>;
 
 struct Shared {
     latest: Mutex<Option<PreparedFrame>>,
     error: Mutex<Option<String>>,
     paused: AtomicBool,
+    mirror: AtomicBool,
     speed_bits: AtomicU32,
     importance_bits: AtomicU32,
     stop: AtomicBool,
@@ -305,7 +306,7 @@ struct Shared {
 }
 
 /// Active background video or webcam stream.
-pub struct LiveTarget {
+pub struct LiveStream {
     shared: Arc<Shared>,
     reader: Option<JoinHandle<()>>,
     source: LiveSource,
@@ -313,10 +314,9 @@ pub struct LiveTarget {
     zones: u32,
     fps: f32,
     looping: bool,
-    mirror: bool,
 }
 
-impl LiveTarget {
+impl LiveStream {
     /// Spawns ffmpeg and waits for the first decoded frame (up to 10 seconds).
     pub fn start(
         source: LiveSource,
@@ -328,7 +328,7 @@ impl LiveTarget {
     ) -> Result<(Self, PreparedFrame), String> {
         let (out_w, out_h) = (grid.width * zones, grid.height * zones);
         let is_camera = matches!(source, LiveSource::Camera(_));
-        let mut child = spawn_ffmpeg(&source, out_w, out_h, opts.looping, opts.mirror)?;
+        let mut child = spawn_ffmpeg(&source, out_w, out_h, opts.looping)?;
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
 
@@ -336,6 +336,7 @@ impl LiveTarget {
             latest: Mutex::new(None),
             error: Mutex::new(None),
             paused: AtomicBool::new(opts.paused),
+            mirror: AtomicBool::new(opts.mirror),
             speed_bits: AtomicU32::new(opts.speed.clamp(0.1, 4.0).to_bits()),
             importance_bits: AtomicU32::new(importance.clamp(0.0, 1.0).to_bits()),
             stop: AtomicBool::new(false),
@@ -369,7 +370,6 @@ impl LiveTarget {
             zones,
             fps,
             looping: opts.looping,
-            mirror: opts.mirror,
         };
 
         match first_rx.recv_timeout(Duration::from_secs(10)) {
@@ -404,6 +404,11 @@ impl LiveTarget {
         self.shared.paused.store(paused, Ordering::Relaxed);
     }
 
+    /// Only cameras are mirrored.
+    pub fn set_mirror(&self, mirror: bool) {
+        self.shared.mirror.store(mirror, Ordering::Relaxed);
+    }
+
     pub fn set_speed(&self, speed: f32) {
         self.shared
             .speed_bits
@@ -432,20 +437,16 @@ impl LiveTarget {
     pub fn options_in_effect(&self, opts: LiveOptions) -> LiveOptions {
         LiveOptions {
             looping: self.looping,
-            mirror: self.mirror,
             ..opts
         }
     }
 
     pub fn needs_restart(&self, opts: LiveOptions) -> bool {
-        match self.source {
-            LiveSource::File(_) => self.looping != opts.looping,
-            LiveSource::Camera(_) => self.mirror != opts.mirror,
-        }
+        !self.is_camera() && self.looping != opts.looping
     }
 }
 
-impl Drop for LiveTarget {
+impl Drop for LiveStream {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(mut child) = self.shared.child.lock().unwrap().take() {
@@ -463,9 +464,8 @@ fn spawn_ffmpeg(
     out_w: u32,
     out_h: u32,
     looping: bool,
-    mirror: bool,
 ) -> Result<Child, String> {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = tool("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error"]);
     let scale_crop = format!(
         "scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop={out_w}:{out_h}"
@@ -476,7 +476,6 @@ fn spawn_ffmpeg(
                 cmd.args(["-stream_loop", "-1"]);
             }
             cmd.arg("-i").arg(path);
-            cmd.args(["-vf", &scale_crop]);
         }
         LiveSource::Camera(name) => {
             #[cfg(windows)]
@@ -492,25 +491,14 @@ fn spawn_ffmpeg(
             {
                 cmd.args(["-f", "avfoundation", "-fflags", "nobuffer", "-flags", "low_delay", "-i", name]);
             }
-            let vf = if mirror {
-                format!("hflip,{scale_crop}")
-            } else {
-                scale_crop
-            };
-            cmd.args(["-vf", &vf]);
         }
     }
+    cmd.args(["-vf", &scale_crop]);
     cmd.args(["-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    no_window(&mut cmd);
-    cmd.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            "ffmpeg not found: install it and add it to PATH".to_string()
-        }
-        _ => format!("ffmpeg: {e}"),
-    })
+    cmd.spawn().map_err(|e| start_error("ffmpeg", e))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -585,6 +573,9 @@ fn reader_loop(
             continue;
         }
 
+        if is_camera && shared.mirror.load(Ordering::Relaxed) {
+            mirror(&mut raw, (grid.width * zones) as usize);
+        }
         let importance = f32::from_bits(shared.importance_bits.load(Ordering::Relaxed));
         let frame = prepare_frame(&raw, &mut lab_buf, grid, zones, importance);
         shared.frames.fetch_add(1, Ordering::Relaxed);
@@ -598,6 +589,13 @@ fn reader_loop(
     }
 }
 
+/// Flips an RGB24 picture left to right.
+fn mirror(raw: &mut [u8], width: usize) {
+    for row in raw.chunks_exact_mut(width * 3) {
+        row.as_chunks_mut::<3>().0.reverse();
+    }
+}
+
 fn prepare_frame(
     raw: &[u8],
     lab_buf: &mut Vec<[f32; 3]>,
@@ -606,17 +604,15 @@ fn prepare_frame(
     importance: f32,
 ) -> PreparedFrame {
     color::rgb24_to_oklab_into(raw, lab_buf);
-    let (looks, mean) = if zones == 1 {
-        (lab_buf.as_flattened().to_vec(), lab_buf.clone())
+    let looks = if zones == 1 {
+        lab_buf.as_flattened().to_vec()
     } else {
-        let looks = tiles::slot_looks(grid, zones, lab_buf);
-        let mean = tiles::mean_colours(&looks, zones);
-        (looks, mean)
+        tiles::slot_looks(grid, zones, lab_buf)
     };
-    let weight = contrast_weights(grid, &mean, importance);
+    let weight = contrast_weights(grid, &tiles::mean_colours(&looks, zones), importance);
     PreparedFrame {
+        rgb: raw.as_chunks::<3>().0.to_vec(),
         looks,
-        mean,
         weight,
     }
 }
@@ -649,17 +645,23 @@ I2026-12-06 [INFO] [VCAMDS] ffmpeg.exe
         assert!((info.fps - 29.97).abs() < 0.01);
     }
 
+    #[test]
+    fn mirror_flips_every_row() {
+        let mut raw: Vec<u8> = (0..18).collect();
+        mirror(&mut raw, 3);
+        assert_eq!(raw, [6, 7, 8, 3, 4, 5, 0, 1, 2, 15, 16, 17, 12, 13, 14, 9, 10, 11]);
+    }
+
     /// ffmpeg at debug level writes far more to stderr than a pipe holds; it
     /// would stall while stdout is being read unless stderr is drained.
     #[test]
     fn chatty_stderr_never_stalls_stdout() {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = tool("ffmpeg");
         cmd.args(["-v", "debug", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=30:duration=2"])
             .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        no_window(&mut cmd);
         let mut child = cmd.spawn().expect("ffmpeg should be installed");
         let tail = StderrTail::spawn(child.stderr.take().unwrap());
         let mut out = Vec::new();
@@ -676,7 +678,7 @@ I2026-12-06 [INFO] [VCAMDS] ffmpeg.exe
             "teekas_pixel_video_test_{}.mp4",
             std::process::id()
         ));
-        let mut gen = Command::new("ffmpeg");
+        let mut gen = tool("ffmpeg");
         gen.args([
             "-y",
             "-hide_banner",
@@ -692,7 +694,6 @@ I2026-12-06 [INFO] [VCAMDS] ffmpeg.exe
             "yuv420p",
         ])
         .arg(&path);
-        no_window(&mut gen);
         let status = gen.status().expect("ffmpeg should be installed");
         assert!(status.success(), "ffmpeg failed to generate test video");
 
@@ -701,7 +702,7 @@ I2026-12-06 [INFO] [VCAMDS] ffmpeg.exe
         assert!((info.fps - 30.0).abs() < 1.0);
 
         let grid = Grid::new(16, 12);
-        let (live, first) = LiveTarget::start(
+        let (live, first) = LiveStream::start(
             LiveSource::File(path.clone()),
             grid,
             1,

@@ -5,27 +5,32 @@ use std::time::{Duration, Instant};
 
 use teekas_pixel_core::{CostParams, DistanceLaw, EngineParams, Mode};
 
+use crate::blocks::{self, Block};
+use crate::facing::Facing;
 use crate::images::{output_dir, Picture};
+use crate::minecraft::{Kinds, KindsBy, DEFAULT_RUN_SPEED};
 use crate::session::Session;
 use crate::sim::{Physics, RenderMode};
 use crate::tiles::{GridBy, Order, TileOptions};
 use crate::video::{LiveOptions, VIDEO_EXTENSIONS};
 
-const USAGE: &str = "usage: teekas-pixel --headless [--source gradient|builtin|PATH|DIR] [--target builtin|gradient|PATH|camera:NAME]
+const USAGE: &str = "usage: teekas-pixel --headless [--source gradient|builtin|PATH|DIR|camera:NAME] [--target builtin|gradient|PATH|camera:NAME]
     [--width 128] [--mode swap|exact] [--distance 18.0] [--quadratic] [--radius 0] [--min-gain 0.001] [--absolute]
     [--importance 0.5] [--limit 0] [--classic|--live] [--ramp 0.22] [--frames 480] [--every 10] [--scale 4]
     [--dots] [--back-at FRAME] [--replay-at FRAME] [--finish-at FRAME] [--video FILE.mp4] [--out DIR]
-  a folder as source makes its pictures the tiles:
-    [--grid-by count|width] [--order random|name] [--zones 2] [--tile 32]";
+  a folder as source makes its pictures the tiles, --cut makes them from a still picture:
+    [--cut] [--grid-by count|width] [--order random|name] [--zones 2] [--tile 32]
+  mobs exported by TeekasFigure as source, saved for the Minecraft mod at the end:
+    [--mobs-out FILE.bin] [--run-speed 6] [--floor BLOCK] [--kinds 16|all] [--any-mobs]
+    [--facing colour|lines|random|straight]";
 
-fn picture(s: &str, allow_live: bool) -> Picture {
+fn picture(s: &str) -> Picture {
     match s {
         "gradient" => Picture::Gradient,
         "builtin" => Picture::Builtin,
-        p if allow_live && p.starts_with("camera:") => Picture::Camera(p["camera:".len()..].into()),
-        p if std::path::Path::new(p).is_dir() => Picture::Folder(p.into()),
-        p if allow_live
-            && std::path::Path::new(p)
+        p if p.starts_with("camera:") => Picture::Camera(p["camera:".len()..].into()),
+        p if std::path::Path::new(p).is_dir() => Picture::from_folder(p.into()),
+        p if std::path::Path::new(p)
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| {
@@ -37,6 +42,17 @@ fn picture(s: &str, allow_live: bool) -> Picture {
         }
         p => Picture::File(p.into()),
     }
+}
+
+/// A block by its id, with or without namespace and state.
+fn block(id: &str) -> Result<Block, String> {
+    let name = |s: &str| s.trim_start_matches("minecraft:").split('[').next().unwrap_or_default().to_string();
+    if let Some(b) = [Block::white_concrete(), Block::black_concrete()].into_iter().find(|b| name(&b.id) == name(id)) {
+        return Ok(b);
+    }
+    let jar = blocks::find_jar().ok_or(format!("Minecraft {} is not installed", blocks::GAME_VERSION))?;
+    let found = blocks::load(&jar)?.into_iter().find(|b| name(&b.id) == name(id));
+    found.ok_or_else(|| format!("no full block {id} in {}", jar.display()))
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -60,6 +76,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut replay_at = None;
     let mut finish_at = None;
     let mut tiles = TileOptions::default();
+    let mut kinds = Kinds::default();
+    let mut floor = Block::white_concrete();
+    let mut mobs_out: Option<std::path::PathBuf> = None;
+    let mut run_speed = DEFAULT_RUN_SPEED;
     let mut video_path: Option<std::path::PathBuf> = None;
     let mut out = output_dir().join(format!("headless_{}", crate::images::timestamp()));
 
@@ -73,8 +93,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let num = |v: String| v.parse::<f32>().map_err(|e| format!("{a}: {e}"));
         match a.as_str() {
             "--headless" => {}
-            "--source" => source = picture(&val()?, false),
-            "--target" => target = picture(&val()?, true),
+            "--source" => source = picture(&val()?),
+            "--target" => target = picture(&val()?),
             "--width" => width = num(val()?)? as u32,
             "--mode" => {
                 mode = if val()? == "exact" {
@@ -106,6 +126,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 tiles.grid_by = if val()? == "width" { GridBy::Width } else { GridBy::Count }
             }
             "--order" => tiles.order = if val()? == "name" { Order::Name } else { Order::Random },
+            "--cut" => tiles.cut = true,
+            "--any-mobs" => tiles.suit = false,
+            "--kinds" => match val()?.as_str() {
+                "all" => kinds.by = KindsBy::All,
+                n => kinds.best = num(n.into())? as u32,
+            },
+            "--facing" => {
+                tiles.facing = match val()?.as_str() {
+                    "colour" => Facing::Colour,
+                    "lines" => Facing::Lines,
+                    "random" => Facing::Random,
+                    "straight" => Facing::Straight,
+                    other => return Err(format!("unknown facing {other}\n{USAGE}")),
+                }
+            }
+            "--floor" => floor = block(&val()?)?,
+            "--mobs-out" => mobs_out = Some(val()?.into()),
+            "--run-speed" => run_speed = num(val()?)?,
             "--zones" => tiles.zones = (num(val()?)? as u32).clamp(1, 4),
             "--tile" => tiles.tile_px = (num(val()?)? as u32).clamp(4, 256).next_power_of_two(),
             _ => return Err(format!("unknown argument {a}\n{USAGE}")),
@@ -138,7 +176,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         params,
         importance,
         tiles,
-        LiveOptions::default(),
+        &kinds,
+        &floor,
+        [LiveOptions::default(); 2],
     )?;
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let (rw, rh) = (s.grid.width * scale, s.grid.height * scale);
@@ -149,6 +189,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         s.grid.height,
         s.grid.len()
     );
+    let mut used: Vec<_> = s.cards.iter().filter(|c| c.count > 0).map(|c| (c.count, &c.name)).collect();
+    used.sort_unstable_by(|a, b| b.cmp(a));
+    for (count, name) in used {
+        println!("{count:6} {name}");
+    }
 
     let mut video = match &video_path {
         Some(p) => Some(crate::record::Video::start(p, rw, rh, "rgba")?),
@@ -211,17 +256,23 @@ pub fn run(args: &[String]) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(16));
         }
     }
+    if let Some(path) = mobs_out {
+        let export = s.mob_export(physics, run_speed).ok_or("--mobs-out needs mobs as source")?;
+        export.write(device.clone(), queue.clone(), &path)?;
+        println!("mobs -> {}", path.display());
+    }
     if let Some(v) = video {
         println!("video -> {}", v.finish()?.display());
     }
     let st = s.engine.status();
     println!(
-        "done -> {}\nphysics+voronoi {:.2} ms/frame\ncost {:.3}, rounds {}, converged {}",
+        "done -> {}\nphysics+voronoi {:.2} ms/frame\ncost {:.3}, rounds {}, converged {}, at rest {}",
         out.display(),
         gpu_time.as_secs_f64() * 1000.0 / frames.max(1) as f64,
         st.cost,
         st.rounds,
-        st.converged
+        st.converged,
+        s.sim.is_still()
     );
     Ok(())
 }

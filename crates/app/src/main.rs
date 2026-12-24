@@ -1,10 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod blocks;
 mod dialog;
+mod drawing;
+mod facing;
 mod gpu;
 mod headless;
 mod images;
+mod minecraft;
 mod session;
 mod sim;
 mod record;

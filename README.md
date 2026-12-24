@@ -12,6 +12,11 @@ B can be a still image, a video file or your webcam. A can also be a folder of p
 
 - Morph any picture into any other and back again.
 - Use a video or webcam as B and watch the pixels chase it live.
+- Paint over A with a brush and watch its pixels flow into your strokes.
+- Paint your own picture as A and watch it slowly crawl apart and turn into B while you're still painting.
+- Use a video or webcam as A too, so B is built out of a playing video.
+- Cut A into square pieces and move those instead of pixels, like a puzzle put together wrong.
+- Build pictures out of Minecraft mobs and play the run in the game with real ones.
 - Turn a folder of pictures (emoji, photos, Minecraft blocks, whatever) into a mosaic.
 - Choose how pixels pick their places: fast parallel swaps, or an exact solve with the Hungarian method for small grids.
 - Tune the physics: presets (liquid, classic, live video), magnet strength and ramp, flocking, max speed, walls.
@@ -43,14 +48,31 @@ cargo test --release
 
 ## How to use it
 
-1. In **Pictures**, pick A and B. B can be a file, a video, your webcam, a built-in picture or a gradient. A can be a file or a folder.
+1. In **Pictures**, pick A and B. B can be a file, a video, your webcam, a built-in picture, a gradient or your own drawing. A can be any of these too, and also a folder. **cut into pieces** moves square pieces of A instead of pixels.
 2. Set **grid width**. That's how many pixels across the picture is built from. Bigger looks nicer but is heavier.
 3. In **Direction**, press **Build B** or **Back to A**. **Replay** plays the last transition again from the start.
 4. Play with **Assignment** (who goes where) and **Physics** (how they get there).
 
 `Space` pauses the physics.
 
-A few tips:
+When A or B is a **Drawing**, the left button paints on the canvas, the right button moves the picture and `Ctrl+Z` undoes the last stroke. If you paint A, **swaps/s** sets how fast your drawing falls apart, and **let me finish drawing first** holds the paint in place until you're ready.
+
+## Mobs in Minecraft
+
+Press **Mobs** for A and every element becomes a mob seen from above, one per block. The program picks mobs whose colours B needs, scatters them at random and works out who runs where. **Export for Minecraft** saves the whole run to a small `.bin` file.
+
+**Floor** is the block they stand on: any full opaque block of the game, seen from above. The textures come from your own copy of Minecraft 1.21.1, the program finds it in the standard launcher folder or asks for its jar. Without the game there is only white and black concrete.
+
+**Palette** decides which mobs take part. **to suit B** finds the few kinds that build B best together, you only set how many. Click a mob to remove it or add another, then the palette becomes your own. **A mob is seen as** sets how many colours a mob is compared by, from one mean colour (1×1) to 4×4. Hover a mob to see it the way the program does. On dark blocks 3×3 often looks best, on light ones 1×1 or 2×2.
+
+**Mobs face** sets how mobs stand in B. **by colour** turns each one so that its colours match its place best, this gives the most accurate picture. **along lines** lays them along the contours like brush strokes, **at random** and **straight** speak for themselves. On the run they always look where they go.
+
+In the game the [mod](minecraft/mob-runner) builds a platform of that block, puts a mob on every block, lifts you high above it and lets the crowd run. Its menu can also make the mobs up to 4 times bigger without moving them. Afterwards it puts everything back.
+
+The mob pictures come from the mob export of [TeekasFigure](https://github.com/biolog-end/TeekasFigure). Put that folder next to the program as `mobs`, or just pick it when asked.
+
+## Tips
+
 
 - **distance penalty** decides how far a pixel is willing to travel. Low means pixels fly across the whole picture, high means they mostly shuffle locally.
 - **importance map** makes edges and details more important than flat background, so faces and outlines come together first.
@@ -70,4 +92,5 @@ Any unknown flag, like `--help`, prints the full list of options.
 
 - `crates/core` is the engine with no GPU or UI: cost model, colour conversion, swap solver, Hungarian solver, importance map. It can be reused on its own.
 - `crates/app` is the window app: winit + wgpu + egui, the GPU simulation and shaders, video through ffmpeg, recording and headless mode.
+- `minecraft/mob-runner` is the Fabric mod for Minecraft 1.21.1 that plays exported mob runs.
 - `crates/app/assets` holds the icon (an Aseprite file plus PNG/ICO) and the built-in target picture. `icon_v1_clean` is the older, cleaner version of the icon.

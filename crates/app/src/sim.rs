@@ -1,9 +1,11 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use crate::tiles::TileSet;
+use crate::gpu::{self, buffer};
+use crate::tiles::{Tile, TileSet};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -35,7 +37,9 @@ struct SimUniform {
     age: f32,
     ramp: f32,
     sidestep: f32,
-    _pad: [f32; 3],
+    /// 1 when elements turn as they go.
+    turning: u32,
+    _pad: [f32; 2],
 }
 
 /// Buffer pixel of a particle = `pos * scale + off`.
@@ -66,10 +70,13 @@ struct DrawUniform {
     atlas_size: [f32; 2],
     tile_px: f32,
     atlas_cols: u32,
-    /// 1 when elements are tiles from the atlas.
+    /// 1 when elements are tiles from the atlas, 2 when those turn and lie on
+    /// a floor.
     tiles: u32,
     max_lod: f32,
-    _pad: [f32; 2],
+    /// The floor's place in the atlas, after all the tiles.
+    floor: u32,
+    _pad: f32,
 }
 
 /// What elements look like.
@@ -87,6 +94,7 @@ struct Atlas {
     tile_px: u32,
     size: [u32; 2],
     levels: u32,
+    floor: Option<u32>,
 }
 
 /// Values per prefix-sum block (`scan.wgsl`).
@@ -224,6 +232,74 @@ struct View {
     draw_groups: [wgpu::BindGroup; 2],
     /// Seeds buffer the last flood pass wrote.
     last: usize,
+    /// What the seeds show: scale, offset and `Sim::moves`.
+    filled: Option<(f32, [f32; 2], u64)>,
+}
+
+/// Steps between looks at whether anything moves: reading back costs about a
+/// millisecond.
+const PROBE_EVERY: u32 = 16;
+
+/// Finds out from the GPU whether anything still moves, without waiting for
+/// it: the answer is a few frames old.
+struct Probe {
+    /// Set by a step with motion.
+    motion: wgpu::Buffer,
+    copy: wgpu::Buffer,
+    stage: Stage,
+    mapped: Arc<AtomicBool>,
+    /// Something was changed since `copy` was taken.
+    outdated: bool,
+}
+
+#[derive(PartialEq)]
+enum Stage {
+    Free,
+    /// The copy is part of a frame that is on its way.
+    Copied,
+    Mapping,
+}
+
+impl Probe {
+    fn new(device: &wgpu::Device) -> Self {
+        let motion = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+        Self {
+            motion: buffer(device, "motion", 4, motion),
+            copy: buffer(device, "motion copy", 4, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
+            stage: Stage::Free,
+            mapped: Arc::default(),
+            outdated: false,
+        }
+    }
+
+    /// Takes a copy after a step, unless one is still on its way.
+    fn take(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if self.stage == Stage::Free {
+            encoder.copy_buffer_to_buffer(&self.motion, 0, &self.copy, 0, 4);
+            self.stage = Stage::Copied;
+            self.outdated = false;
+        }
+    }
+
+    /// Call between frames; true once a step without any motion is known.
+    fn at_rest(&mut self) -> bool {
+        match self.stage {
+            Stage::Free => {}
+            Stage::Copied => {
+                let mapped = self.mapped.clone();
+                self.copy.slice(..).map_async(wgpu::MapMode::Read, move |r| mapped.store(r.is_ok(), Ordering::Release));
+                self.stage = Stage::Mapping;
+            }
+            Stage::Mapping if self.mapped.swap(false, Ordering::Acquire) => {
+                let moved = self.copy.slice(..).get_mapped_range().iter().any(|&b| b != 0);
+                self.copy.unmap();
+                self.stage = Stage::Free;
+                return !moved && !self.outdated;
+            }
+            Stage::Mapping => {}
+        }
+        false
+    }
 }
 
 /// One level of the multi-block prefix sum: `len` values and their block sums.
@@ -237,6 +313,10 @@ struct ScanLevel {
 fn split(total: u32) -> (u32, u32) {
     let x = total.clamp(1, 32768);
     (x, total.div_ceil(x))
+}
+
+fn pack_color(c: [u8; 3]) -> u32 {
+    u32::from_le_bytes([c[0], c[1], c[2], 255])
 }
 
 /// 1×1 stand-in bound when elements are plain colours.
@@ -264,7 +344,8 @@ fn empty_texture(device: &wgpu::Device) -> wgpu::TextureView {
 fn upload_atlas(device: &wgpu::Device, queue: &wgpu::Queue, set: &TileSet) -> Result<(Atlas, wgpu::TextureView), String> {
     let px = set.px;
     let max = device.limits().max_texture_dimension_2d;
-    let count = set.tiles.len() as u32;
+    let tiles: Vec<&Tile> = set.tiles.iter().chain(&set.floor).collect();
+    let count = tiles.len() as u32;
     let cols = (max / px).min(count).max(1);
     let rows = count.div_ceil(cols);
     if rows * px > max {
@@ -295,7 +376,7 @@ fn upload_atlas(device: &wgpu::Device, queue: &wgpu::Queue, set: &TileSet) -> Re
         for r in 0..rows {
             strip.fill(0);
             for c in 0..cols {
-                let Some(tile) = set.tiles.get((r * cols + c) as usize) else { break };
+                let Some(tile) = tiles.get((r * cols + c) as usize) else { break };
                 let src = &tile.mips[level as usize];
                 for y in 0..lp {
                     let at = y * row_bytes + c as usize * lp * 4;
@@ -332,6 +413,7 @@ fn upload_atlas(device: &wgpu::Device, queue: &wgpu::Queue, set: &TileSet) -> Re
         tile_px: px,
         size,
         levels,
+        floor: set.floor.as_ref().map(|_| count - 1),
     };
     Ok((atlas, texture.create_view(&Default::default())))
 }
@@ -346,11 +428,23 @@ pub struct Sim {
     frame: u32,
     age: f32,
     pending_scatter: bool,
+    probe: Probe,
+    /// Everyone is in place, so steps change nothing.
+    still: bool,
+    /// Counts what moved particles, to know when a view is out of date.
+    moves: u64,
+    /// Of the last step.
+    physics: Physics,
 
     /// Sorted by grid cell after every step.
     particles: wgpu::Buffer,
     colors: wgpu::Buffer,
+    /// What `colors` holds.
+    packed: Vec<u32>,
     ids: wgpu::Buffer,
+    /// Per element where it should face in its slot, then where each faces
+    /// now; only for elements that turn.
+    headings: wgpu::Buffer,
     cell_start: wgpu::Buffer,
     sim_uniform: wgpu::Buffer,
     sim_group: wgpu::BindGroup,
@@ -463,16 +557,11 @@ impl Sim {
             contents: bytemuck::cast_slice(&init),
             usage: usage_rw | wgpu::BufferUsages::COPY_SRC,
         });
-        let sorted = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sorted particles"),
-            size: std::mem::size_of_val(init.as_slice()) as u64,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
+        let sorted = buffer(&device, "sorted particles", std::mem::size_of_val(init.as_slice()) as u64, wgpu::BufferUsages::STORAGE);
         // Per element: packed sRGB colour, or the tile's atlas index.
         let (packed, atlas, atlas_view): (Vec<u32>, _, _) = match looks {
             Looks::Colors(colors) => (
-                colors.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], 255])).collect(),
+                colors.iter().map(|&c| pack_color(c)).collect(),
                 None,
                 empty_texture(&device),
             ),
@@ -485,7 +574,7 @@ impl Sim {
         let colors = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("colors"),
             contents: bytemuck::cast_slice(&packed),
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas sampler"),
@@ -500,29 +589,16 @@ impl Sim {
             contents: bytemuck::cast_slice(&identity),
             usage: usage_rw,
         });
+        let turning = atlas.is_some_and(|a| a.floor.is_some());
+        let headings = buffer(&device, "headings", if turning { n as u64 * 8 } else { 4 }, usage_rw);
         let targets = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("targets"),
             contents: bytemuck::cast_slice(&identity),
             usage: usage_rw,
         });
-        let cell_start = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cell start"),
-            size: (n as u64 + 1) * 4,
-            usage: usage_rw | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let rank = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rank"),
-            size: n as u64 * 4,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let sim_uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sim uniform"),
-            size: std::mem::size_of::<SimUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let cell_start = buffer(&device, "cell start", (n as u64 + 1) * 4, usage_rw | wgpu::BufferUsages::COPY_SRC);
+        let rank = buffer(&device, "rank", n as u64 * 4, wgpu::BufferUsages::STORAGE);
+        let sim_uniform = buffer(&device, "sim uniform", std::mem::size_of::<SimUniform>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
 
         let sim_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sim layout"),
@@ -534,8 +610,11 @@ impl Sim {
                 storage(4, true, cs),
                 storage(5, false, cs),
                 storage(6, false, cs),
+                storage(7, false, cs),
+                storage(8, false, cs),
             ],
         });
+        let probe = Probe::new(&device);
         let sim_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sim group"),
             layout: &sim_layout,
@@ -547,6 +626,8 @@ impl Sim {
                 entry(4, &ids),
                 entry(5, &cell_start),
                 entry(6, &rank),
+                entry(7, &headings),
+                entry(8, &probe.motion),
             ],
         });
         let sim_module = device.create_shader_module(wgpu::include_wgsl!("shaders/sim.wgsl"));
@@ -568,12 +649,7 @@ impl Sim {
         let sums: Vec<wgpu::Buffer> = lens
             .iter()
             .map(|len| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("scan sums"),
-                    size: len.div_ceil(SCAN_BLOCK) as u64 * 4,
-                    usage: wgpu::BufferUsages::STORAGE,
-                    mapped_at_creation: false,
-                })
+                buffer(&device, "scan sums", len.div_ceil(SCAN_BLOCK) as u64 * 4, wgpu::BufferUsages::STORAGE)
             })
             .collect();
         let scan_levels = lens
@@ -610,18 +686,8 @@ impl Sim {
                 storage(3, false, cs),
             ],
         });
-        let jfa_uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("jfa uniform"),
-            size: UNIFORM_STRIDE * MAX_JFA_PASSES,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let rec_jfa_uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rec jfa uniform"),
-            size: UNIFORM_STRIDE * MAX_JFA_PASSES,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let jfa_uniform = buffer(&device, "jfa uniform", UNIFORM_STRIDE * MAX_JFA_PASSES, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let rec_jfa_uniform = buffer(&device, "rec jfa uniform", UNIFORM_STRIDE * MAX_JFA_PASSES, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let jfa_module = device.create_shader_module(wgpu::include_wgsl!("shaders/jfa.wgsl"));
         let jfa_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("jfa pipeline layout"),
@@ -653,20 +719,11 @@ impl Sim {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                storage(6, true, fs),
             ],
         });
-        let draw_uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("draw uniform"),
-            size: std::mem::size_of::<DrawUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let rec_draw_uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rec draw uniform"),
-            size: std::mem::size_of::<DrawUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let draw_uniform = buffer(&device, "draw uniform", std::mem::size_of::<DrawUniform>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let rec_draw_uniform = buffer(&device, "rec draw uniform", std::mem::size_of::<DrawUniform>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
         let draw_module = device.create_shader_module(wgpu::include_wgsl!("shaders/draw.wgsl"));
         let draw_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("draw pipeline layout"),
@@ -717,9 +774,15 @@ impl Sim {
             frame: 0,
             age: 0.0,
             pending_scatter: false,
+            probe,
+            still: false,
+            moves: 0,
+            physics: Physics::default(),
             particles,
             colors,
+            packed,
             ids,
+            headings,
             cell_start,
             sim_uniform,
             sim_group,
@@ -753,6 +816,65 @@ impl Sim {
         self.queue
             .write_buffer(&self.ids, first as u64 * 4, bytemuck::cast_slice(ids));
         self.pending_scatter = true;
+        self.wake();
+    }
+
+    /// Steps count again after a change to where elements belong.
+    fn wake(&mut self) {
+        self.still = false;
+        self.probe.outdated = true;
+    }
+
+    /// Every element is in its slot and nothing changes until there is
+    /// something new to build.
+    pub fn is_still(&self) -> bool {
+        self.still
+    }
+
+    /// Gives elements new `(element, sRGB)` colours; for plain-colour
+    /// elements only. Returns the entries that changed something.
+    pub fn recolour(&mut self, colors: impl IntoIterator<Item = (u32, [u8; 3])>) -> Vec<(u32, [u8; 3])> {
+        const CHUNK: usize = 4096;
+        assert!(self.atlas.is_none(), "tiles have no colour of their own");
+        let mut changed = Vec::new();
+        let mut dirty = vec![false; self.packed.len().div_ceil(CHUNK)];
+        for (id, c) in colors {
+            let new = pack_color(c);
+            let old = &mut self.packed[id as usize];
+            if *old != new {
+                *old = new;
+                changed.push((id, c));
+                dirty[id as usize / CHUNK] = true;
+            }
+        }
+        for c in (0..dirty.len()).filter(|&c| dirty[c]) {
+            let range = c * CHUNK..((c + 1) * CHUNK).min(self.packed.len());
+            self.queue
+                .write_buffer(&self.colors, range.start as u64 * 4, bytemuck::cast_slice(&self.packed[range]));
+        }
+        changed
+    }
+
+    /// Which way each element should face once it is in its slot, in radians
+    /// clockwise from up.
+    pub fn face(&mut self, headings: &[f32]) {
+        self.write_headings(0, headings);
+    }
+
+    /// Turns every element at once.
+    pub fn turn(&mut self, headings: &[f32]) {
+        self.write_headings(self.n as u64, headings);
+    }
+
+    fn write_headings(&mut self, first: u64, headings: &[f32]) {
+        self.wake();
+        assert_eq!(headings.len(), self.n as usize);
+        self.queue
+            .write_buffer(&self.headings, first * 4, bytemuck::cast_slice(headings));
+    }
+
+    fn turning(&self) -> bool {
+        self.atlas.is_some_and(|a| a.floor.is_some())
     }
 
     /// Restarts the melt timer so the magnet ramps up from zero again.
@@ -777,6 +899,8 @@ impl Sim {
         self.queue
             .write_buffer(&self.particles, 0, bytemuck::cast_slice(&reset));
         self.age = 0.0;
+        self.moves += 1;
+        self.wake();
     }
 
     /// Resets particles AND target slots to identity (`element i in slot i`),
@@ -792,6 +916,14 @@ impl Sim {
         self.frame = self.frame.wrapping_add(1);
         if dt > 0.0 {
             self.age += dt;
+        }
+        if *physics != self.physics {
+            self.physics = *physics;
+            self.wake();
+        }
+        self.still |= self.probe.at_rest();
+        if self.still {
+            return;
         }
         let u = SimUniform {
             grid_w: self.grid_w,
@@ -814,7 +946,8 @@ impl Sim {
             age: self.age,
             ramp: physics.ramp.max(0.001),
             sidestep: physics.sidestep,
-            _pad: [0.0; 3],
+            turning: self.turning() as u32,
+            _pad: [0.0; 2],
         };
         self.queue
             .write_buffer(&self.sim_uniform, 0, bytemuck::bytes_of(&u));
@@ -830,7 +963,11 @@ impl Sim {
         if dt <= 0.0 {
             return;
         }
+        self.moves += 1;
         encoder.clear_buffer(&self.cell_start, 0, None);
+        if self.frame.is_multiple_of(PROBE_EVERY) {
+            encoder.clear_buffer(&self.probe.motion, 0, None);
+        }
         let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_bind_group(0, &self.sim_group, &[]);
         pass.set_pipeline(&self.count);
@@ -854,6 +991,39 @@ impl Sim {
             pass.set_pipeline(pipeline);
             pass.dispatch_workgroups(gx, gy, 1);
         }
+        drop(pass);
+        if self.frame.is_multiple_of(PROBE_EVERY) {
+            self.probe.take(encoder);
+        }
+    }
+
+    /// Where every element is now, in slots.
+    pub fn positions(&self) -> Vec<[f32; 2]> {
+        let bytes = self.read_back(&self.particles, self.n as u64 * std::mem::size_of::<Particle>() as u64);
+        let mut out = vec![[0.0; 2]; self.n as usize];
+        for p in bytemuck::cast_slice::<u8, Particle>(&bytes) {
+            out[p.id as usize] = p.pos;
+        }
+        out
+    }
+
+    fn read_back(&self, from: &wgpu::Buffer, size: u64) -> Vec<u8> {
+        let readback = buffer(&self.device, "readback", size, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(from, 0, &readback, 0, size);
+        self.queue.submit(Some(encoder.finish()));
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::Maintain::Wait);
+        let data = slice.get_mapped_range().to_vec();
+        data
+    }
+
+    /// One `step` on its own, outside a frame.
+    pub fn advance(&mut self, physics: &Physics, dt: f32) {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.step(&mut encoder, physics, dt);
+        self.queue.submit(Some(encoder.finish()));
     }
 
     pub fn reset_camera(&mut self) {
@@ -868,6 +1038,16 @@ impl Sim {
         let Some(v) = &self.view else { return 1.0 };
         let fit = (v.vw as f32 / self.grid_w as f32).min(v.vh as f32 / self.grid_h as f32);
         fit * self.camera.zoom
+    }
+
+    /// Grid point under `at` (pixels from the view's top-left corner).
+    pub fn grid_at(&self, at: [f32; 2]) -> [f32; 2] {
+        let Some(v) = &self.view else { return [0.0; 2] };
+        let s = self.pixels_per_cell();
+        [
+            self.camera.center[0] + (at[0] - v.vw as f32 / 2.0) / s,
+            self.camera.center[1] + (at[1] - v.vh as f32 / 2.0) / s,
+        ]
     }
 
     /// Zooms by `factor`, keeping the grid point under `at` (pixels from the
@@ -918,12 +1098,8 @@ impl Sim {
         let (bw, bh) = (vw + 2 * MARGIN, vh + 2 * MARGIN);
         let device = &self.device;
         let seeds = [0, 1].map(|_| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("seeds"),
-                size: bw as u64 * bh as u64 * SEED_BYTES,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
+            let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+            buffer(device, "seeds", bw as u64 * bh as u64 * SEED_BYTES, usage)
         });
         let jfa_group = |dir: usize| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -962,6 +1138,7 @@ impl Sim {
                         binding: 5,
                         resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
                     },
+                    entry(6, &self.headings),
                 ],
             })
         };
@@ -975,6 +1152,7 @@ impl Sim {
             jfa_groups,
             draw_groups,
             last: 0,
+            filled: None,
         }
     }
 
@@ -991,10 +1169,6 @@ impl Sim {
     pub fn voronoi(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let Some(v) = &self.view else { return };
         let (scale, off) = self.transform(v);
-        self.voronoi_with(encoder, scale, off);
-    }
-
-    fn voronoi_with(&mut self, encoder: &mut wgpu::CommandEncoder, scale: f32, off: [f32; 2]) {
         let Some(mut v) = self.view.take() else { return };
         self.run_jfa(&mut v, &self.jfa_uniform, encoder, scale, off);
         self.view = Some(v);
@@ -1008,6 +1182,11 @@ impl Sim {
         scale: f32,
         off: [f32; 2],
     ) {
+        let shows = Some((scale, off, self.moves));
+        if v.filled == shows {
+            return;
+        }
+        v.filled = shows;
         // Entry 0 is the splat, then halving steps and one extra step-1 pass
         // that fixes most of JFA's leftover errors.
         let reach = ((JFA_REACH_CELLS * scale).ceil() as u32).max(1).next_power_of_two();
@@ -1057,21 +1236,10 @@ impl Sim {
     pub fn set_draw(&self, origin: [f32; 2], mode: RenderMode) {
         let Some(v) = &self.view else { return };
         let (scale, off) = self.transform(v);
-        self.write_draw_uniform_into(&self.draw_uniform, v, origin, scale, off, mode);
+        self.write_draw_uniform(&self.draw_uniform, v, origin, scale, off, mode);
     }
 
     fn write_draw_uniform(
-        &self,
-        v: &View,
-        origin: [f32; 2],
-        scale: f32,
-        off: [f32; 2],
-        mode: RenderMode,
-    ) {
-        self.write_draw_uniform_into(&self.draw_uniform, v, origin, scale, off, mode);
-    }
-
-    fn write_draw_uniform_into(
         &self,
         buf: &wgpu::Buffer,
         v: &View,
@@ -1096,9 +1264,10 @@ impl Sim {
             atlas_size: self.atlas.map_or([1.0; 2], |a| a.size.map(|v| v as f32)),
             tile_px: self.atlas.map_or(1.0, |a| a.tile_px as f32),
             atlas_cols: self.atlas.map_or(1, |a| a.cols),
-            tiles: self.atlas.is_some() as u32,
+            tiles: self.atlas.is_some() as u32 + self.turning() as u32,
             max_lod: self.atlas.map_or(0.0, |a| (a.levels - 1) as f32),
-            _pad: [0.0; 2],
+            floor: self.atlas.and_then(|a| a.floor).unwrap_or(0),
+            _pad: 0.0,
         };
         self.queue.write_buffer(buf, 0, bytemuck::bytes_of(&u));
     }
@@ -1145,7 +1314,8 @@ impl Sim {
         // Same aspect ratio (within even-rounding tolerance): cover to avoid
         // 1px border slivers. Different aspect (picture changed mid-recording):
         // contain so nothing is cropped.
-        let scale = if (sx - sy).abs() / sx.max(sy) < 0.015 {
+        let short = self.grid_w.min(self.grid_h) as f32;
+        let scale = if (sx - sy).abs() / sx.max(sy) < 0.015 || (sx - sy).abs() * short < 2.0 {
             sx.max(sy)
         } else {
             sx.min(sy)
@@ -1156,27 +1326,30 @@ impl Sim {
             vh as f32 / 2.0 + m - (self.grid_h as f32 / 2.0) * scale,
         ];
         self.run_jfa(&mut v, &self.rec_jfa_uniform, encoder, scale, off);
-        self.write_draw_uniform_into(&self.rec_draw_uniform, &v, [0.0, 0.0], scale, off, mode);
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("record picture pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_pipeline(&self.draw_rgba);
-            pass.set_bind_group(0, &v.draw_groups[v.last], &[]);
-            pass.draw(0..3, 0..1);
-        }
+        self.write_draw_uniform(&self.rec_draw_uniform, &v, [0.0, 0.0], scale, off, mode);
+        self.paint(encoder, &v, target);
         self.rec_view = Some(v);
+    }
+
+    /// Draws a view into a texture of its size.
+    fn paint(&self, encoder: &mut wgpu::CommandEncoder, v: &View, target: &wgpu::TextureView) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("picture pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.draw_rgba);
+        pass.set_bind_group(0, &v.draw_groups[v.last], &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// Drops the offscreen recording buffers once recording has stopped.
@@ -1195,59 +1368,64 @@ impl Sim {
     /// Renders the current on-screen view off-screen and reads it back.
     pub fn capture(&self, mode: RenderMode) -> Option<image::RgbaImage> {
         let v = self.view.as_ref()?;
-        let (scale, off) = self.transform(v);
-        self.capture_view(v, scale, off, mode)
+        self.set_draw([0.0, 0.0], mode);
+        let texture = self.canvas(v.vw, v.vh);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.paint(&mut encoder, v, &texture.create_view(&Default::default()));
+        self.read_picture(encoder, &texture)
     }
 
     /// Renders the full generated picture (`[0, grid_w] × [0, grid_h]`) without
     /// camera zoom/pan or letterboxing, at the picture's own aspect ratio.
     pub fn export_picture(&mut self, mode: RenderMode) -> Option<image::RgbaImage> {
-        let (rw, rh) = self.export_size(mode);
-        let prev_view = self.view.take();
-        let prev_camera = self.camera;
+        let size = self.export_size();
+        let texture = self.canvas(size.0, size.1);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        // A recording that is going on keeps its own view.
+        let recording = self.rec_view.take();
+        self.render_picture_to(&mut encoder, &texture.create_view(&Default::default()), size, mode);
+        self.rec_view = recording;
+        self.read_picture(encoder, &texture)
+    }
 
-        self.camera = Camera {
-            center: [self.grid_w as f32 / 2.0, self.grid_h as f32 / 2.0],
-            zoom: 1.0,
-        };
-        self.ensure_view(rw, rh);
-        let img = self.view.as_ref().map(|v| (v.vw, v.vh)).and_then(|(vw, vh)| {
-            // Cover scale guarantees edge fragments stay inside [0, grid] even
-            // if clamping rounded rw/rh by a subpixel.
-            let scale = (vw as f32 / self.grid_w as f32).max(vh as f32 / self.grid_h as f32);
-            let m = MARGIN as f32;
-            let off = [
-                vw as f32 / 2.0 + m - self.camera.center[0] * scale,
-                vh as f32 / 2.0 + m - self.camera.center[1] * scale,
-            ];
-            let mut encoder = self.device.create_command_encoder(&Default::default());
-            self.voronoi_with(&mut encoder, scale, off);
-            self.queue.submit(Some(encoder.finish()));
-            self.view
-                .as_ref()
-                .and_then(|v| self.capture_view(v, scale, off, mode))
-        });
+    fn canvas(&self, width: u32, height: u32) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("canvas"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    }
 
-        self.view = prev_view;
-        self.camera = prev_camera;
-        img
+    /// Submits `encoder` and waits for what it painted on `texture`.
+    fn read_picture(&self, mut encoder: wgpu::CommandEncoder, texture: &wgpu::Texture) -> Option<image::RgbaImage> {
+        let (w, h) = (texture.width(), texture.height());
+        let readback = gpu::texture_readback(&self.device, w, h);
+        gpu::copy_texture(&mut encoder, texture, &readback);
+        self.queue.submit(Some(encoder.finish()));
+        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::Maintain::Wait);
+        image::RgbaImage::from_raw(w, h, gpu::read_pixels(&readback, w))
     }
 
     /// Output pixel size for `export_picture`: native tile resolution for tile
     /// mosaics, or an exact integer multiple of the grid for pixels (at least
     /// ~1024 px on the long side so Voronoi shapes and dots stay sharp),
     /// clamped to GPU texture and JFA buffer limits.
-    fn export_size(&self, mode: RenderMode) -> (u32, u32) {
+    fn export_size(&self) -> (u32, u32) {
         let (gw, gh) = (self.grid_w as f64, self.grid_h as f64);
         let long = self.grid_w.max(self.grid_h);
         let desired_scale = match self.atlas {
             Some(a) => a.tile_px as f64,
-            None => {
-                let min_long = match mode {
-                    RenderMode::Voronoi | RenderMode::Dots => 1024u32,
-                };
-                (min_long / long).max(1) as f64
-            }
+            None => (1024 / long).max(1) as f64,
         };
         let limits = self.device.limits();
         // JFA packs coordinates in quarter-pixel 16-bit fixed point (max 16383).
@@ -1274,108 +1452,11 @@ impl Sim {
         (rw, rh)
     }
 
-    fn capture_view(
-        &self,
-        v: &View,
-        scale: f32,
-        off: [f32; 2],
-        mode: RenderMode,
-    ) -> Option<image::RgbaImage> {
-        let (rw, rh) = (v.vw, v.vh);
-        self.write_draw_uniform(v, [0.0, 0.0], scale, off, mode);
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("capture"),
-            size: wgpu::Extent3d {
-                width: rw,
-                height: rh,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let padded = (rw * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("capture readback"),
-            size: padded as u64 * rh as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
-            let view = texture.create_view(&Default::default());
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("capture pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_pipeline(&self.draw_rgba);
-            pass.set_bind_group(0, &v.draw_groups[v.last], &[]);
-            pass.draw(0..3, 0..1);
-        }
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::ImageCopyBuffer {
-                buffer: &readback,
-                layout: wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: Some(rh),
-                },
-            },
-            texture.size(),
-        );
-        self.queue.submit(Some(encoder.finish()));
-        let slice = readback.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::Maintain::Wait);
-        let data = slice.get_mapped_range();
-        let mut pixels = Vec::with_capacity((rw * rh * 4) as usize);
-        for row in 0..rh {
-            let at = (row * padded) as usize;
-            pixels.extend_from_slice(&data[at..at + (rw * 4) as usize]);
-        }
-        drop(data);
-        readback.unmap();
-        image::RgbaImage::from_raw(rw, rh, pixels)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    impl Sim {
-        fn read_back(&self, buffer: &wgpu::Buffer, size: u64) -> Vec<u8> {
-            let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("test readback"),
-                size,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            let mut encoder = self.device.create_command_encoder(&Default::default());
-            encoder.copy_buffer_to_buffer(buffer, 0, &readback, 0, size);
-            self.queue.submit(Some(encoder.finish()));
-            let slice = readback.slice(..);
-            slice.map_async(wgpu::MapMode::Read, |_| {});
-            self.device.poll(wgpu::Maintain::Wait);
-            let data = slice.get_mapped_range().to_vec();
-            data
-        }
-    }
 
     /// Steps a scrambled grid big enough for a three-level prefix sum and
     /// checks that the per-cell sort keeps every particle exactly once.
@@ -1492,6 +1573,38 @@ mod tests {
     }
 
     #[test]
+    fn screen_shows_the_picture_and_follows_the_camera() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        let Ok((_, device, queue)) = pollster::block_on(crate::gpu::request_device(&instance, None)) else {
+            eprintln!("no GPU, skipped");
+            return;
+        };
+        let colors: Vec<[u8; 3]> = (0..16).map(|i| [i * 16, 255 - i * 16, i * 7]).collect();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut sim = Sim::new(Arc::new(device), Arc::new(queue), format, 4, 4, Looks::Colors(&colors)).unwrap();
+        sim.ensure_view(200, 200);
+        let show = |sim: &mut Sim| {
+            let mut encoder = sim.device.create_command_encoder(&Default::default());
+            sim.voronoi(&mut encoder);
+            sim.queue.submit(Some(encoder.finish()));
+            sim.capture(RenderMode::Voronoi).unwrap()
+        };
+        let centre = |img: &image::RgbaImage, x: u32, y: u32, cell: u32| {
+            let p = img.get_pixel(x * cell + cell / 2, y * cell + cell / 2);
+            [p[0], p[1], p[2]]
+        };
+        for _ in 0..2 {
+            let whole = show(&mut sim);
+            (0..16).for_each(|i| assert_eq!(centre(&whole, i % 4, i / 4, 50), colors[i as usize], "{i}"));
+        }
+        sim.zoom_at([0.0, 0.0], 2.0);
+        let corner = show(&mut sim);
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            assert_eq!(centre(&corner, x, y, 100), colors[(y * 4 + x) as usize], "zoomed {x} {y}");
+        }
+    }
+
+    #[test]
     fn render_picture_to_coexists_with_zoomed_screen_pass() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
         let Ok((_, device, queue)) = pollster::block_on(crate::gpu::request_device(&instance, None)) else {
@@ -1531,43 +1644,70 @@ mod tests {
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
-        let padded = (rw * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("test rec readback"),
-            size: padded as u64 * rh as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let readback = gpu::texture_readback(&device, rw, rh);
 
         let mut encoder = device.create_command_encoder(&Default::default());
         sim.voronoi(&mut encoder);
         sim.set_draw([0.0, 0.0], RenderMode::Voronoi);
         sim.render_picture_to(&mut encoder, &view, (rw, rh), RenderMode::Voronoi);
-        encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::ImageCopyBuffer {
-                buffer: &readback,
-                layout: wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: Some(rh),
-                },
-            },
-            target.size(),
-        );
+        gpu::copy_texture(&mut encoder, &target, &readback);
         queue.submit(Some(encoder.finish()));
 
-        let slice = readback.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
+        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         device.poll(wgpu::Maintain::Wait);
-        let data = slice.get_mapped_range();
-        let px = |x: u32, y: u32| -> [u8; 4] {
-            let at = (y * padded + x * 4) as usize;
-            [data[at], data[at + 1], data[at + 2], data[at + 3]]
-        };
+        let img = image::RgbaImage::from_raw(rw, rh, gpu::read_pixels(&readback, rw)).unwrap();
+        let px = |x: u32, y: u32| img.get_pixel(x, y).0;
         assert_eq!(px(0, 0), [255, 0, 0, 255]);
         assert_eq!(px(rw - 1, 0), [0, 255, 0, 255]);
         assert_eq!(px(0, rh - 1), [0, 0, 255, 255]);
         assert_eq!(px(rw - 1, rh - 1), [255, 255, 0, 255]);
+    }
+
+    #[test]
+    fn crowd_comes_to_rest_and_wakes_up() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        let Ok((_, device, queue)) = pollster::block_on(crate::gpu::request_device(&instance, None)) else {
+            eprintln!("no GPU, skipped");
+            return;
+        };
+        let (w, h) = (32u32, 20u32);
+        let n = w * h;
+        let colors = vec![[0u8; 3]; n as usize];
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut sim = Sim::new(Arc::new(device), Arc::new(queue), format, w, h, Looks::Colors(&colors)).unwrap();
+        let mut physics = Physics::liquid();
+        // Steps until it rests; everyone must then be in place.
+        let settle = |sim: &mut Sim, physics: &Physics, ids: &[u32]| {
+            for _ in 0..3000 {
+                sim.advance(physics, 1.0 / 60.0);
+                sim.device.poll(wgpu::Maintain::Wait);
+                if sim.is_still() {
+                    let at = sim.positions();
+                    for (slot, &e) in ids.iter().enumerate() {
+                        let goal = [(slot as u32 % w) as f32 + 0.5, (slot as u32 / w) as f32 + 0.5];
+                        assert!((at[e as usize][0] - goal[0]).hypot(at[e as usize][1] - goal[1]) < 0.01);
+                    }
+                    return;
+                }
+            }
+            panic!("never came to rest");
+        };
+        let mirrored: Vec<u32> = (0..n).map(|s| n - 1 - s).collect();
+        let identity: Vec<u32> = (0..n).collect();
+        sim.upload_ids(0, &mirrored);
+        settle(&mut sim, &physics, &mirrored);
+        let moves = sim.moves;
+        sim.advance(&physics, 1.0 / 60.0);
+        assert_eq!(sim.moves, moves, "nothing to do at rest");
+
+        sim.upload_ids(0, &identity);
+        assert!(!sim.is_still());
+        settle(&mut sim, &physics, &identity);
+        sim.reset_positions(&mirrored);
+        assert!(!sim.is_still());
+        settle(&mut sim, &physics, &identity);
+        physics.viscosity += 1.0;
+        sim.advance(&physics, 1.0 / 60.0);
+        assert!(!sim.is_still(), "new physics may move someone");
     }
 }

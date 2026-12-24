@@ -1,14 +1,23 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbaImage};
 
+use crate::drawing::Drawing;
+
 pub const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 
 const FOLDER_AS_TARGET: &str = "A folder of pictures can only be the source (A)";
-const LIVE_AS_SOURCE: &str = "Video and camera can only be the target (B)";
 
 const DEFAULT_TARGET: &[u8] = include_bytes!("../assets/default_target.png");
+
+/// Picture A, whose elements move, or picture B, which they build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Source,
+    Target,
+}
 
 /// Where a picture comes from.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,15 +29,38 @@ pub enum Picture {
     File(PathBuf),
     /// Pictures in a folder, each one a tile (source only).
     Folder(PathBuf),
-    /// Video file decoded as a live stream (target only).
+    /// Minecraft mobs exported by TeekasFigure, each one a tile (source only).
+    Mobs(PathBuf),
+    /// Video file decoded as a live stream.
     Video(PathBuf),
-    /// Live webcam device (target only).
+    /// Live webcam device.
     Camera(String),
+    /// The user's drawing, as it was when the picture was chosen or rebuilt.
+    Drawing(Arc<Drawing>),
 }
 
 impl Picture {
     pub fn is_live(&self) -> bool {
         matches!(self, Picture::Video(_) | Picture::Camera(_))
+    }
+
+    /// A folder of pictures, or of mobs when it is an export of those.
+    pub fn from_folder(dir: PathBuf) -> Self {
+        if crate::minecraft::is_mob_folder(&dir) {
+            Picture::Mobs(dir)
+        } else {
+            Picture::Folder(dir)
+        }
+    }
+
+    /// Many separate pictures, each one an element.
+    pub fn is_collection(&self) -> bool {
+        matches!(self, Picture::Folder(_) | Picture::Mobs(_))
+    }
+
+    /// One picture that never changes, so it can be cut into pieces.
+    pub fn is_still(&self) -> bool {
+        matches!(self, Picture::Gradient | Picture::Builtin | Picture::File(_))
     }
 
     pub fn label(&self, ru: bool) -> String {
@@ -53,6 +85,7 @@ impl Picture {
                 if ru { "папка" } else { "folder" },
                 p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into())
             ),
+            Picture::Mobs(_) => if ru { "мобы Minecraft" } else { "Minecraft mobs" }.into(),
             Picture::Video(p) => format!(
                 "{} {}",
                 if ru { "видео" } else { "video" },
@@ -62,6 +95,7 @@ impl Picture {
                 "{} {name}",
                 if ru { "камера" } else { "camera" },
             ),
+            Picture::Drawing(_) => if ru { "твой рисунок" } else { "your drawing" }.into(),
         }
     }
 
@@ -69,12 +103,12 @@ impl Picture {
     /// header read, not the whole image decoded.
     pub fn aspect(&self) -> Result<f32, String> {
         let (w, h) = match self {
-            Picture::Gradient => (1, 1),
+            Picture::Gradient | Picture::Drawing(_) => (1, 1),
             Picture::Builtin => image::load_from_memory(DEFAULT_TARGET)
                 .map(|i| (i.width(), i.height()))
                 .map_err(|e| e.to_string())?,
             Picture::File(p) => image::image_dimensions(p).map_err(|e| format!("{}: {e}", p.display()))?,
-            Picture::Folder(_) => return Err(FOLDER_AS_TARGET.into()),
+            Picture::Folder(_) | Picture::Mobs(_) => return Err(FOLDER_AS_TARGET.into()),
             Picture::Video(p) => return crate::video::probe_video(p).map(|i| i.aspect()),
             Picture::Camera(_) => return Ok(crate::video::DEFAULT_CAMERA_ASPECT),
         };
@@ -83,11 +117,12 @@ impl Picture {
 
     fn load(&self) -> Result<RgbaImage, String> {
         match self {
-            Picture::Gradient => unreachable!("gradient is generated, not loaded"),
+            Picture::Gradient | Picture::Drawing(_) | Picture::Video(_) | Picture::Camera(_) => {
+                unreachable!("generated or streamed, not loaded")
+            }
             Picture::Builtin => image::load_from_memory(DEFAULT_TARGET).map_err(|e| e.to_string()),
             Picture::File(p) => image::open(p).map_err(|e| format!("{}: {e}", p.display())),
-            Picture::Folder(_) => Err(FOLDER_AS_TARGET.into()),
-            Picture::Video(_) | Picture::Camera(_) => Err(LIVE_AS_SOURCE.into()),
+            Picture::Folder(_) | Picture::Mobs(_) => Err(FOLDER_AS_TARGET.into()),
         }
         .map(|i| i.to_rgba8())
     }
@@ -96,6 +131,9 @@ impl Picture {
     pub fn pixels(&self, w: u32, h: u32) -> Result<Vec<[u8; 3]>, String> {
         if *self == Picture::Gradient {
             return Ok(gradient(w, h));
+        }
+        if let Picture::Drawing(d) = self {
+            return Ok(d.render(w, h).on_paper());
         }
         let img = DynamicImage::ImageRgba8(self.load()?)
             .resize_to_fill(w, h, FilterType::Lanczos3)

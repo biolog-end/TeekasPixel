@@ -3,14 +3,15 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use crate::video::StderrTail;
+use crate::gpu;
+use crate::video::{start_error, tool, StderrTail};
 
 pub const FPS: f64 = 60.0;
 /// Frames queued for the encoder before new ones are dropped.
@@ -30,7 +31,7 @@ pub struct Video {
 impl Video {
     /// Starts ffmpeg encoding `width × height` frames of `pix_fmt` to `path`.
     pub fn start(path: &Path, width: u32, height: u32, pix_fmt: &str) -> Result<Self, String> {
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = tool("ffmpeg");
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", pix_fmt])
             .args(["-s", &format!("{width}x{height}"), "-framerate", &FPS.to_string(), "-i", "-"])
             // H.264 in yuv420p needs even sides.
@@ -41,16 +42,7 @@ impl Video {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = cmd.spawn().map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => "ffmpeg not found: install it and add it to PATH".to_string(),
-            _ => format!("ffmpeg: {e}"),
-        })?;
+        let mut child = cmd.spawn().map_err(|e| start_error("ffmpeg", e))?;
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stderr = StderrTail::spawn(child.stderr.take().expect("piped stderr"));
         let (tx, rx) = sync_channel::<(Vec<u8>, u32)>(QUEUE);
@@ -134,7 +126,6 @@ pub struct Recorder {
     size: (u32, u32),
     texture: wgpu::Texture,
     texture_view: wgpu::TextureView,
-    padded_row: u32,
     free: Vec<Readback>,
     /// In flight, oldest first.
     pending: VecDeque<Readback>,
@@ -162,16 +153,9 @@ impl Recorder {
             view_formats: &[],
         });
         let texture_view = texture.create_view(&Default::default());
-        let padded_row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let free = (0..RING)
             .map(|_| Readback {
-                buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("recording readback"),
-                    size: padded_row as u64 * height as u64,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                }),
+                buffer: gpu::texture_readback(device, width, height),
                 ready: Arc::new(AtomicBool::new(false)),
                 taken_at: 0.0,
             })
@@ -182,7 +166,6 @@ impl Recorder {
             size: (width, height),
             texture,
             texture_view,
-            padded_row,
             free,
             pending: VecDeque::new(),
         })
@@ -206,23 +189,7 @@ impl Recorder {
     /// after the encoder has been submitted.
     pub fn capture(&mut self, encoder: &mut wgpu::CommandEncoder) -> bool {
         let Some(mut rb) = self.free.pop() else { return false };
-        let (w, h) = self.size;
-        encoder.copy_texture_to_buffer(
-            self.texture.as_image_copy(),
-            wgpu::ImageCopyBuffer {
-                buffer: &rb.buffer,
-                layout: wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.padded_row),
-                    rows_per_image: Some(h),
-                },
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
+        gpu::copy_texture(encoder, &self.texture, &rb.buffer);
         rb.taken_at = self.started.elapsed().as_secs_f64();
         rb.ready.store(false, Ordering::Release);
         self.pending.push_back(rb);
@@ -246,16 +213,7 @@ impl Recorder {
         device.poll(if wait { wgpu::Maintain::Wait } else { wgpu::Maintain::Poll });
         while self.pending.front().is_some_and(|rb| rb.ready.load(Ordering::Acquire)) {
             let rb = self.pending.pop_front().unwrap();
-            let (w, h) = self.size;
-            let row = (w * 4) as usize;
-            let mut frame = Vec::with_capacity(row * h as usize);
-            {
-                let data = rb.buffer.slice(..).get_mapped_range();
-                for y in 0..h as usize {
-                    let at = y * self.padded_row as usize;
-                    frame.extend_from_slice(&data[at..at + row]);
-                }
-            }
+            let frame = gpu::read_pixels(&rb.buffer, self.size.0);
             rb.buffer.unmap();
             self.video.push_at(frame, rb.taken_at);
             self.free.push(rb);
@@ -283,7 +241,7 @@ mod tests {
     /// and decodes the mp4: right size, right colours, real-time length.
     #[test]
     fn records_offscreen_texture() {
-        if Command::new("ffmpeg").arg("-version").output().is_err() {
+        if tool("ffmpeg").arg("-version").output().is_err() {
             eprintln!("no ffmpeg, skipped");
             return;
         }
@@ -316,7 +274,7 @@ mod tests {
         let elapsed = rec.seconds();
         rec.finish(&device).unwrap();
 
-        let out = Command::new("ffmpeg")
+        let out = tool("ffmpeg")
             .args(["-v", "error", "-i"])
             .arg(&path)
             .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])

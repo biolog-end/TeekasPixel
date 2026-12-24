@@ -1,6 +1,8 @@
-//! Pictures from a folder as elements: each becomes a square tile, described
-//! for matching by the OKLab colours of its k×k zones.
+//! Pictures as elements: files from a folder or pieces cut from one picture.
+//! Each becomes a square tile, described for matching by the OKLab colours of
+//! its k×k zones.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use image::imageops::FilterType;
@@ -10,6 +12,12 @@ use rand::{rngs::SmallRng, SeedableRng};
 use rayon::prelude::*;
 use teekas_pixel_core::color::srgb8_to_oklab;
 use teekas_pixel_core::Grid;
+
+use crate::facing::Facing;
+use crate::images::Picture;
+
+/// Longest side of a picture cut into pieces, in pixels.
+const MAX_CUT_SIDE: u32 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GridBy {
@@ -35,6 +43,27 @@ pub struct TileOptions {
     pub zones: u32,
     /// Texture size of one tile, a power of two.
     pub tile_px: u32,
+    /// Move square pieces of a still picture instead of single pixels.
+    pub cut: bool,
+    /// Shrink bigger mobs to one block instead of leaving them out.
+    pub shrink: bool,
+    /// Choose mobs by what B needs instead of taking every kind equally.
+    pub suit: bool,
+    pub facing: Facing,
+}
+
+impl TileOptions {
+    /// Whether `source` is cut into pieces.
+    pub fn cuts(&self, source: &Picture) -> bool {
+        self.cut && source.is_still()
+    }
+
+    /// Texture size of one piece on `grid`: smaller than `tile_px` when the
+    /// whole picture would get too large.
+    pub fn piece_px(&self, grid: Grid) -> u32 {
+        let fits = (MAX_CUT_SIDE / grid.width.max(grid.height)).max(1);
+        self.tile_px.min(1 << fits.ilog2())
+    }
 }
 
 impl Default for TileOptions {
@@ -44,6 +73,10 @@ impl Default for TileOptions {
             order: Order::Random,
             zones: 2,
             tile_px: 32,
+            cut: false,
+            shrink: true,
+            suit: true,
+            facing: Facing::Colour,
         }
     }
 }
@@ -99,14 +132,15 @@ pub fn arrange(pictures: usize, slots: usize, order: Order, seed: u64) -> Vec<u3
     out
 }
 
-/// One picture as a tile: its mip chain (RGBA, largest first) and its look.
+/// One picture as a tile: its mip chain (premultiplied RGBA, largest first)
+/// and its look.
 pub struct Tile {
     pub mips: Vec<Vec<u8>>,
     pub look: Vec<f32>,
 }
 
 /// Square-cropped, `px`-sized tile with alpha composited on black.
-fn load_tile(path: &Path, px: u32, zones: u32) -> Result<Tile, String> {
+pub fn load_tile(path: &Path, px: u32, zones: u32) -> Result<Tile, String> {
     let img = image::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let (w, h) = img.dimensions();
     let side = w.min(h);
@@ -124,6 +158,11 @@ fn load_tile(path: &Path, px: u32, zones: u32) -> Result<Tile, String> {
             [c(p[0]), c(p[1]), c(p[2]), 255]
         })
         .collect();
+    Ok(tile(base, px, zones))
+}
+
+/// Tile from its `px × px` opaque RGBA pixels.
+pub fn tile(base: Vec<u8>, px: u32, zones: u32) -> Tile {
     let look = zone_look(&base, px, zones);
     let mut mips = vec![base];
     let mut size = px;
@@ -142,13 +181,54 @@ fn load_tile(path: &Path, px: u32, zones: u32) -> Result<Tile, String> {
         mips.push(next);
         size = half;
     }
-    Ok(Tile { mips, look })
+    Tile { mips, look }
+}
+
+/// Premultiplied RGBA pixels laid over opaque ones.
+pub fn over(rgba: &[u8], floor: &[u8]) -> Vec<u8> {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(floor.as_chunks::<4>().0)
+        .flat_map(|(p, f)| {
+            let through = 255 - p[3] as u32;
+            [0, 1, 2, 3].map(|c| (p[c] as u32 + (f[c] as u32 * through + 127) / 255).min(255) as u8)
+        })
+        .collect()
+}
+
+/// Cuts a still picture into one piece per slot of `grid`, in place.
+pub fn cut(picture: &Picture, grid: Grid, opts: TileOptions) -> Result<TileSet, String> {
+    let px = opts.piece_px(grid);
+    let row = (grid.width * px) as usize;
+    let rgb = picture.pixels(grid.width * px, grid.height * px)?;
+    let size = px as usize;
+    let tiles = (0..grid.len())
+        .into_par_iter()
+        .map(|slot| {
+            let (sx, sy) = (slot % grid.width as usize, slot / grid.width as usize);
+            let base = (0..size)
+                .flat_map(|y| {
+                    let start = (sy * size + y) * row + sx * size;
+                    rgb[start..start + size].iter().flat_map(|c| [c[0], c[1], c[2], 255])
+                })
+                .collect();
+            tile(base, px, opts.zones)
+        })
+        .collect();
+    Ok(TileSet {
+        px,
+        tiles,
+        tile_of: (0..grid.len() as u32).collect(),
+        floor: None,
+        skipped: Vec::new(),
+    })
 }
 
 /// Mean OKLab colour of each of the `zones × zones` zones of an RGBA tile,
 /// row by row, scaled by `1 / zones` so that squared look distances are the
 /// mean over the zones (comparable to a single pixel's).
-fn zone_look(rgba: &[u8], px: u32, zones: u32) -> Vec<f32> {
+pub fn zone_look(rgba: &[u8], px: u32, zones: u32) -> Vec<f32> {
     let mut sums = vec![[0f32; 3]; (zones * zones) as usize];
     let mut counts = vec![0u32; sums.len()];
     for y in 0..px {
@@ -190,7 +270,10 @@ pub fn slot_looks(grid: Grid, zones: u32, lab: &[[f32; 3]]) -> Vec<f32> {
 }
 
 /// Mean colour of each look (for the importance map), undoing the zone scale.
-pub fn mean_colours(looks: &[f32], zones: u32) -> Vec<[f32; 3]> {
+pub fn mean_colours(looks: &[f32], zones: u32) -> Cow<'_, [[f32; 3]]> {
+    if zones == 1 {
+        return Cow::Borrowed(looks.as_chunks::<3>().0);
+    }
     let per = (zones * zones) as usize;
     looks
         .chunks_exact(per * 3)
@@ -212,18 +295,25 @@ pub struct TileSet {
     pub tiles: Vec<Tile>,
     /// Per element: index into `tiles`.
     pub tile_of: Vec<u32>,
+    /// What lies in every slot under the tiles, which then turn as they go.
+    pub floor: Option<Tile>,
     /// Pictures that could not be read.
     pub skipped: Vec<String>,
 }
 
 /// Loads the pictures `arrangement` uses (each once) and maps elements to them.
-pub fn load(files: &[PathBuf], arrangement: &[u32], opts: TileOptions) -> Result<TileSet, String> {
+pub fn load<T: Sync>(
+    files: &[T],
+    arrangement: &[u32],
+    px: u32,
+    load_tile: impl Fn(&T) -> Result<Tile, String> + Sync,
+) -> Result<TileSet, String> {
     let mut used: Vec<u32> = arrangement.to_vec();
     used.sort_unstable();
     used.dedup();
     let loaded: Vec<Result<Tile, String>> = used
         .par_iter()
-        .map(|&i| load_tile(&files[i as usize], opts.tile_px, opts.zones))
+        .map(|&i| load_tile(&files[i as usize]))
         .collect();
     let mut index = vec![u32::MAX; files.len()];
     let mut tiles = Vec::new();
@@ -255,9 +345,10 @@ pub fn load(files: &[PathBuf], arrangement: &[u32], opts: TileOptions) -> Result
         })
         .collect();
     Ok(TileSet {
-        px: opts.tile_px,
+        px,
         tiles,
         tile_of,
+        floor: None,
         skipped,
     })
 }
@@ -302,6 +393,28 @@ mod tests {
         assert!((g.len() as i64 - 1000).abs() < 40, "{g:?}");
         assert!((g.width as f32 / g.height as f32 - 1.5).abs() < 0.1, "{g:?}");
         assert_eq!(grid_for_count(1, 1.0, 4096), Grid::new(1, 1));
+    }
+
+    #[test]
+    fn pieces_put_the_picture_back_together() {
+        let grid = Grid::new(6, 4);
+        let opts = TileOptions {
+            tile_px: 8,
+            cut: true,
+            ..Default::default()
+        };
+        let set = cut(&Picture::Gradient, grid, opts).unwrap();
+        assert_eq!((set.px, set.tiles.len()), (8, 24));
+        let whole = Picture::Gradient.pixels(48, 32).unwrap();
+        for (i, c) in whole.iter().enumerate() {
+            let (x, y) = (i % 48, i / 48);
+            let base = &set.tiles[y / 8 * 6 + x / 8].mips[0];
+            let at = (y % 8 * 8 + x % 8) * 4;
+            assert_eq!(base[at..at + 3], c[..]);
+        }
+        // Pieces of a fine grid shrink instead of blowing the picture up.
+        assert_eq!(opts.piece_px(Grid::new(1024, 700)), 4);
+        assert!(!opts.cuts(&Picture::Camera("cam".into())));
     }
 
     #[test]

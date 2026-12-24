@@ -1,51 +1,50 @@
-use std::sync::mpsc::Receiver;
-use std::path::PathBuf;
+mod panel;
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use teekas_pixel_core::{DistanceLaw, EngineParams, Mode};
+use teekas_pixel_core::{EngineParams, Mode};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::Window;
 
-use crate::images::{output_dir, timestamp, Picture};
+use crate::blocks::{self, Block};
+use crate::drawing::{Brush, Drawing};
+use crate::images::{output_dir, timestamp, Picture, Side};
+use crate::minecraft::{self, Card, Kinds};
 use crate::record::Recorder;
-use crate::session::{Session, MAX_SIDE};
-use crate::sim::{MagnetMode, Physics, RenderMode};
-use crate::tiles::{self, GridBy, Order, TileOptions};
+use crate::session::Session;
+use crate::sim::{Physics, RenderMode};
+use crate::tiles::{self, TileOptions};
 use crate::video::{self, LiveOptions};
 
-/// Hungarian time ≈ this · n³ on real pictures, measured on a laptop CPU with
-/// AVX2 (96×96: 167 s headless, 264 s with the window running); about 3x
-/// slower without AVX2.
-const EXACT_SECS_PER_N3: f64 = 3.0e-10;
-/// Above this estimate the exact mode shows a warning.
-const EXACT_WARN_SECS: f64 = 20.0;
-
-/// `dim`: floats per look, which the inner loop walks over.
-fn exact_estimate_secs(n: usize, dim: usize) -> f64 {
-    #[cfg(target_arch = "x86_64")]
-    let simd = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
-    #[cfg(not(target_arch = "x86_64"))]
-    let simd = false;
-    let look = (dim as f64 + 4.0) / 7.0;
-    EXACT_SECS_PER_N3 * (n as f64).powi(3) * look * if simd { 1.0 } else { 3.0 }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Which {
-    Source,
-    Target,
-}
+/// Swaps per second a drawing used as A starts with: slow enough to watch it
+/// turn into B while still painting.
+const DRAWING_SWAPS_PER_SEC: f32 = 500.0;
+/// Least gain per swap a streamed A starts with: its colours never stand
+/// still, and chasing tiny gains would keep every pixel in the air.
+const STREAM_MIN_GAIN: f32 = 0.02;
+/// Distance penalty and importance map mobs start with: few of them suit any
+/// one place, so the right ones have to come from far away.
+const MOB_SOLVE: (f32, f32) = (0.5, 0.0);
+/// Side of a block's icon.
+const BLOCK_PX: u32 = 16;
+const BLOCK_COLUMNS: u32 = 32;
+/// Time between frames while nothing on screen changes, input aside.
+const IDLE_FRAME: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, PartialEq)]
 enum DialogTarget {
     SourceImage,
     SourceFolder,
     TargetImage,
-    TargetVideo,
+    Video(Side),
+    /// The game's jar, for its blocks.
+    Jar,
 }
 
 /// Everything the side panel edits.
@@ -54,6 +53,12 @@ struct Controls {
     source: Picture,
     target: Picture,
     width: u32,
+    /// Grid width when A is cut into pieces, far fewer than pixels.
+    cut_width: u32,
+    /// Grid width when A is made of mobs: a block each.
+    mob_width: u32,
+    /// Fastest run of exported mobs, blocks per second.
+    run_speed: f32,
     engine: EngineParams,
     physics: Physics,
     time_scale: f32,
@@ -62,17 +67,33 @@ struct Controls {
     /// 0 = every pixel's colour matters equally, 1 = full contrast map.
     importance: f32,
     tiles: TileOptions,
-    live: LiveOptions,
+    kinds: Kinds,
+    /// What mobs stand on.
+    floor: Block,
+    /// Filter of the block list.
+    block_search: String,
+    /// Per `Side`.
+    live: [LiveOptions; 2],
+    color: [u8; 3],
+    /// Percent of the picture's long side.
+    brush_size: f32,
+    eraser: bool,
 }
 
 enum Action {
     Rebuild,
-    Pick(Which),
+    Pick(Side),
     PickFolder,
-    PickVideo,
-    PickCamera,
+    PickMobs,
+    PickJar,
+    ExportMobs,
+    PickVideo(Side),
+    PickCamera(Side),
     RefreshCameras,
-    Set(Which, Picture),
+    Set(Side, Picture),
+    Fill,
+    Undo,
+    ClearDrawing,
     HeadTo(bool),
     Replay,
     Finish(bool),
@@ -90,6 +111,38 @@ struct Applied {
 }
 
 type Built = Result<Session, String>;
+type Saved = Result<PathBuf, String>;
+
+fn in_background<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(job());
+    });
+    rx
+}
+
+/// Writes a file of the output folder in the background.
+fn save(name: String, write: impl FnOnce(&Path) -> Result<(), String> + Send + 'static) -> Receiver<Saved> {
+    in_background(move || {
+        let dir = output_dir();
+        let path = dir.join(name);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        write(&path)?;
+        Ok(path)
+    })
+}
+
+/// Takes the answer of a background job once there is one; an error means the
+/// job died without an answer.
+fn answer<T>(job: &mut Option<Receiver<T>>) -> Option<Result<T, TryRecvError>> {
+    match job.as_ref()?.try_recv() {
+        Err(TryRecvError::Empty) => None,
+        result => {
+            *job = None;
+            Some(result)
+        }
+    }
+}
 
 /// Mouse input over the canvas during one frame, in egui points.
 #[derive(Default)]
@@ -97,6 +150,8 @@ struct CameraInput {
     pan: egui::Vec2,
     zoom: Option<(egui::Vec2, f32)>,
     reset: bool,
+    /// Where the brush went, while it is held down.
+    brush: Vec<egui::Vec2>,
 }
 
 pub struct App {
@@ -120,11 +175,22 @@ pub struct App {
     /// What the current session shows.
     applied: Option<Applied>,
     dialog: Option<(DialogTarget, Receiver<crate::dialog::Picked>)>,
+    /// Distance penalty and importance map from before mobs were chosen.
+    before_mobs: Option<(f32, f32)>,
+    /// Pictures of the session's mob cards.
+    mob_icons: Vec<egui::TextureHandle>,
+    /// Blocks to choose the floor from, and their icons in rows of `BLOCK_COLUMNS`.
+    blocks: Vec<Block>,
+    block_icons: Option<egui::TextureHandle>,
+    blocks_rx: Option<Receiver<Result<Vec<Block>, String>>>,
+    drawing: Drawing,
+    /// End of the stroke being painted.
+    pen: Option<[f32; 2]>,
     /// Detected video capture devices, populated in the background.
     cameras: Vec<String>,
     cameras_rx: Option<Receiver<Result<Vec<String>, String>>>,
-    /// Automatically pick the first camera once `cameras_rx` resolves.
-    pick_camera_when_ready: bool,
+    /// Pick a camera for this side once `cameras_rx` resolves.
+    pick_camera_when_ready: Option<Side>,
     /// Aspect of `c.target`, read once when the picture is chosen; the panel
     /// needs it every frame.
     target_aspect: Option<f32>,
@@ -135,10 +201,14 @@ pub struct App {
     message: Option<(String, bool)>,
     recording: Option<Recorder>,
     /// A stopped recording that ffmpeg is still writing out.
-    video_done: Option<Receiver<Result<PathBuf, String>>>,
+    video_done: Option<Receiver<Saved>>,
     /// A saved picture still being encoded.
-    png_done: Option<Receiver<Result<PathBuf, String>>>,
+    png_done: Option<Receiver<Saved>>,
+    /// A mob run still being simulated and written.
+    mobs_done: Option<Receiver<Saved>>,
     last_frame: Instant,
+    /// When the next frame is due; input asks for one at once.
+    next_frame: Instant,
     fps: f32,
 }
 
@@ -179,6 +249,9 @@ impl ApplicationHandler for Handler {
             return;
         };
         let response = app.egui_state.on_window_event(&app.window, &event);
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            app.next_frame = Instant::now();
+        }
         if response.consumed {
             return;
         }
@@ -205,7 +278,9 @@ impl ApplicationHandler for Handler {
         if app.window.is_minimized() == Some(true) {
             // Nothing is presented while minimized, so vsync no longer paces
             // the loop: check back now and then instead of spinning.
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(100)));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + IDLE_FRAME));
+        } else if Instant::now() < app.next_frame {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(app.next_frame));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
             app.window.request_redraw();
@@ -259,6 +334,9 @@ impl App {
             source: Picture::Gradient,
             target: Picture::Builtin,
             width: 128,
+            cut_width: 48,
+            mob_width: 64,
+            run_speed: minecraft::DEFAULT_RUN_SPEED,
             engine: EngineParams::default(),
             physics: Physics::default(),
             time_scale: 1.0,
@@ -266,7 +344,13 @@ impl App {
             physics_paused: false,
             importance: 0.5,
             tiles: TileOptions::default(),
-            live: LiveOptions::default(),
+            kinds: Kinds::default(),
+            floor: Block::white_concrete(),
+            block_search: String::new(),
+            live: [LiveOptions::default(); 2],
+            color: [220, 40, 40],
+            brush_size: 6.0,
+            eraser: false,
         };
         let mut app = Self {
             device: Arc::new(device),
@@ -284,9 +368,16 @@ impl App {
             rebuild_queued: false,
             applied: None,
             dialog: None,
+            before_mobs: None,
+            mob_icons: Vec::new(),
+            blocks: Vec::new(),
+            block_icons: None,
+            blocks_rx: None,
+            drawing: Drawing::default(),
+            pen: None,
             cameras: Vec::new(),
             cameras_rx: None,
-            pick_camera_when_ready: false,
+            pick_camera_when_ready: None,
             target_aspect: None,
             folder_count: 0,
             exact_samples: Vec::new(),
@@ -294,7 +385,9 @@ impl App {
             recording: None,
             video_done: None,
             png_done: None,
+            mobs_done: None,
             last_frame: Instant::now(),
+            next_frame: Instant::now(),
             fps: 0.0,
         };
         let size = app.window.inner_size();
@@ -343,18 +436,23 @@ impl App {
                 ..self.sent_params
             });
         }
-        let (tx, rx) = std::sync::mpsc::channel();
+        for picture in [&mut self.c.source, &mut self.c.target] {
+            if let Picture::Drawing(d) = picture {
+                *d = Arc::new(self.drawing.clone());
+            }
+        }
         let (device, queue, format) = (self.device.clone(), self.queue.clone(), self.surface_format);
         let (source, target) = (self.c.source.clone(), self.c.target.clone());
         let (width, params, importance, opts, live_opts) = (
-            self.c.width,
+            self.width(),
             self.c.engine,
             self.c.importance,
             self.c.tiles,
             self.c.live,
         );
-        std::thread::spawn(move || {
-            let s = Session::new(
+        let (kinds, floor) = (self.c.kinds.clone(), self.c.floor.clone());
+        let built = in_background(move || {
+            Session::new(
                 device,
                 queue,
                 format,
@@ -364,40 +462,74 @@ impl App {
                 params,
                 importance,
                 opts,
+                &kinds,
+                &floor,
                 live_opts,
-            );
-            let _ = tx.send(s);
+            )
         });
         let applied = Applied {
             source: self.c.source.clone(),
             target: self.c.target.clone(),
             folder_count: self.folder_count,
         };
-        self.building = Some((params, applied, rx));
+        self.building = Some((params, applied, built));
     }
 
-    fn scan_cameras(&mut self, pick_when_ready: bool) {
-        self.pick_camera_when_ready |= pick_when_ready;
-        if self.cameras_rx.is_some() {
-            return;
+    fn scan_cameras(&mut self, pick_when_ready: Option<Side>) {
+        self.pick_camera_when_ready = pick_when_ready.or(self.pick_camera_when_ready);
+        if self.cameras_rx.is_none() {
+            self.cameras_rx = Some(in_background(video::list_cameras));
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(video::list_cameras());
-        });
-        self.cameras_rx = Some(rx);
+    }
+
+    /// Reads the blocks of the game in the background; without its jar there
+    /// is only concrete.
+    fn load_blocks(&mut self, jar: Option<PathBuf>) {
+        let Some(jar) = jar else {
+            self.set_blocks(vec![Block::white_concrete(), Block::black_concrete()]);
+            return;
+        };
+        self.blocks_rx = Some(in_background(move || blocks::load(&jar)));
+    }
+
+    fn poll_blocks(&mut self) {
+        let Some(Ok(result)) = answer(&mut self.blocks_rx) else { return };
+        match result {
+            Ok(blocks) => self.set_blocks(blocks),
+            Err(e) => {
+                self.message = Some((e, true));
+                if self.blocks.is_empty() {
+                    self.load_blocks(None);
+                }
+            }
+        }
+    }
+
+    fn set_blocks(&mut self, blocks: Vec<Block>) {
+        let rows = (blocks.len() as u32).div_ceil(BLOCK_COLUMNS);
+        let mut sheet = image::RgbaImage::new(BLOCK_COLUMNS * BLOCK_PX, rows * BLOCK_PX);
+        for (i, b) in blocks.iter().enumerate() {
+            let icon = image::imageops::resize(&b.top, BLOCK_PX, BLOCK_PX, image::imageops::FilterType::Nearest);
+            let (x, y) = (i as u32 % BLOCK_COLUMNS * BLOCK_PX, i as u32 / BLOCK_COLUMNS * BLOCK_PX);
+            image::imageops::replace(&mut sheet, &icon, x as i64, y as i64);
+        }
+        let size = [sheet.width() as usize, sheet.height() as usize];
+        let icons = egui::ColorImage::from_rgba_unmultiplied(size, sheet.as_raw());
+        self.block_icons = Some(self.egui_ctx.load_texture("blocks", icons, egui::TextureOptions::NEAREST));
+        if let Some(b) = blocks.iter().find(|b| b.id == self.c.floor.id) {
+            self.c.floor = b.clone();
+        }
+        self.blocks = blocks;
     }
 
     fn poll_cameras(&mut self) {
-        let Some(rx) = &self.cameras_rx else { return };
-        match rx.try_recv() {
-            Ok(Ok(list)) => {
-                self.cameras_rx = None;
+        match answer(&mut self.cameras_rx) {
+            None => {}
+            Some(Ok(Ok(list))) => {
                 self.cameras = list;
-                let pick = std::mem::take(&mut self.pick_camera_when_ready);
-                if pick {
-                    if let Some(first) = self.cameras.first().cloned() {
-                        self.apply(Action::Set(Which::Target, Picture::Camera(first)));
+                if let Some(side) = self.pick_camera_when_ready.take() {
+                    if let Some(camera) = self.free_camera(side) {
+                        self.apply(Action::Set(side, camera));
                     } else {
                         self.message = Some((
                             self.t("No webcam found", "Вебкамера не найдена").into(),
@@ -406,16 +538,11 @@ impl App {
                     }
                 }
             }
-            Ok(Err(e)) => {
-                self.cameras_rx = None;
-                self.pick_camera_when_ready = false;
+            Some(Ok(Err(e))) => {
+                self.pick_camera_when_ready = None;
                 self.message = Some((e, true));
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.cameras_rx = None;
-                self.pick_camera_when_ready = false;
-            }
+            Some(Err(_)) => self.pick_camera_when_ready = None,
         }
     }
 
@@ -425,8 +552,8 @@ impl App {
         };
         let result = match rx.try_recv() {
             Ok(r) => r,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(self.t("Loading failed", "Загрузка не удалась").into()),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(self.t("Loading failed", "Загрузка не удалась").into()),
         };
         let (params, applied, _) = self.building.take().expect("checked above");
         if std::mem::take(&mut self.rebuild_queued) {
@@ -434,12 +561,24 @@ impl App {
             return;
         }
         match result {
-            Ok(s) => {
+            Ok(mut s) => {
+                // Strokes painted while it was loading.
+                for picture in [&applied.source, &applied.target] {
+                    if matches!(picture, Picture::Drawing(d) if **d != self.drawing) {
+                        s.redraw(&self.drawing, params);
+                    }
+                }
                 self.message = (s.skipped > 0).then(|| {
                     let text = tr(self.c.ru, "pictures could not be read and were skipped", "картинок не прочитано, пропущены");
                     (format!("{} {text}", s.skipped), true)
                 });
                 self.target_aspect = Some(s.aspect);
+                let load = |c: &Card| {
+                    let size = [c.picture.width() as usize, c.picture.height() as usize];
+                    let image = egui::ColorImage::from_rgba_unmultiplied(size, c.picture.as_raw());
+                    self.egui_ctx.load_texture(&c.name, image, egui::TextureOptions::LINEAR)
+                };
+                self.mob_icons = s.cards.iter().map(load).collect();
                 self.session = Some(s);
                 self.sent_params = params;
                 self.applied = Some(applied);
@@ -463,10 +602,10 @@ impl App {
             Action::Rebuild => self.rebuild(),
             Action::Pick(which) => {
                 let (target, title) = match (which, self.c.ru) {
-                    (Which::Source, true) => (DialogTarget::SourceImage, "Из чего собирать (A)"),
-                    (Which::Source, false) => (DialogTarget::SourceImage, "Pixels to rearrange (A)"),
-                    (Which::Target, true) => (DialogTarget::TargetImage, "Что собрать (B)"),
-                    (Which::Target, false) => (DialogTarget::TargetImage, "Picture to build (B)"),
+                    (Side::Source, true) => (DialogTarget::SourceImage, "Из чего собирать (A)"),
+                    (Side::Source, false) => (DialogTarget::SourceImage, "Pixels to rearrange (A)"),
+                    (Side::Target, true) => (DialogTarget::TargetImage, "Что собрать (B)"),
+                    (Side::Target, false) => (DialogTarget::TargetImage, "Picture to build (B)"),
                 };
                 let owner = crate::dialog::window_handle(&self.window);
                 self.dialog = Some((target, crate::dialog::open_image(owner, title)));
@@ -480,57 +619,139 @@ impl App {
                 let owner = crate::dialog::window_handle(&self.window);
                 self.dialog = Some((DialogTarget::SourceFolder, crate::dialog::open_folder(owner, title)));
             }
-            Action::PickVideo => {
+            Action::PickMobs => {
+                if let Some(dir) = minecraft::find_folder() {
+                    self.apply(Action::Set(Side::Source, Picture::Mobs(dir)));
+                    return;
+                }
                 let title = if self.c.ru {
-                    "Видео как цель (B)"
+                    "Папка экспорта мобов из TeekasFigure (с mob_mapping.json)"
                 } else {
-                    "Video as target (B)"
+                    "TeekasFigure mob export folder (with mob_mapping.json)"
                 };
                 let owner = crate::dialog::window_handle(&self.window);
-                self.dialog = Some((DialogTarget::TargetVideo, crate::dialog::open_video(owner, title)));
+                self.dialog = Some((DialogTarget::SourceFolder, crate::dialog::open_folder(owner, title)));
             }
-            Action::PickCamera => {
-                if let Picture::Camera(_) = &self.c.target {
-                    self.scan_cameras(false);
-                } else if let Some(first) = self.cameras.first().cloned() {
-                    self.apply(Action::Set(Which::Target, Picture::Camera(first)));
+            Action::PickJar => {
+                let title = if self.c.ru { "Файл игры 1.21.1.jar" } else { "The game's 1.21.1.jar" };
+                let owner = crate::dialog::window_handle(&self.window);
+                self.dialog = Some((DialogTarget::Jar, crate::dialog::open_jar(owner, title)));
+            }
+            Action::ExportMobs => {
+                let export = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.mob_export(self.c.physics, self.c.run_speed));
+                let Some(export) = export else { return };
+                let (device, queue) = (self.device.clone(), self.queue.clone());
+                let name = format!("teekas_mobs_{}.bin", timestamp());
+                self.mobs_done = Some(save(name, move |path| export.write(device, queue, path)));
+            }
+            Action::PickVideo(side) => {
+                let title = match (side, self.c.ru) {
+                    (Side::Source, true) => "Видео, из которого собирать (A)",
+                    (Side::Source, false) => "Video to rearrange (A)",
+                    (Side::Target, true) => "Видео как цель (B)",
+                    (Side::Target, false) => "Video as target (B)",
+                };
+                let owner = crate::dialog::window_handle(&self.window);
+                self.dialog = Some((DialogTarget::Video(side), crate::dialog::open_video(owner, title)));
+            }
+            Action::PickCamera(side) => {
+                if let Picture::Camera(_) = self.picture(side) {
+                    self.scan_cameras(None);
+                } else if let Some(camera) = self.free_camera(side) {
+                    self.apply(Action::Set(side, camera));
                 } else {
-                    self.scan_cameras(true);
+                    self.scan_cameras(Some(side));
                 }
             }
             Action::RefreshCameras => {
-                self.scan_cameras(false);
+                self.scan_cameras(None);
             }
             Action::Set(which, picture) => {
+                let was_moving = self.moving();
                 match which {
-                    Which::Source => {
-                        if let Picture::Folder(dir) = &picture {
-                            match tiles::list_images(dir) {
-                                Ok(files) => self.folder_count = files.len(),
+                    Side::Source => {
+                        let count = match &picture {
+                            Picture::Folder(dir) => Some(tiles::list_images(dir).map(|f| f.len())),
+                            Picture::Mobs(dir) => Some(minecraft::list(dir, self.c.tiles.shrink).map(|m| m.len())),
+                            _ => None,
+                        };
+                        if let Some(count) = count {
+                            match count {
+                                Ok(n) => self.folder_count = n,
                                 Err(e) => {
                                     self.message = Some((e, true));
                                     return;
                                 }
                             }
                         }
-                        self.c.source = picture;
-                    }
-                    Which::Target => {
-                        let was_live = self.c.target.is_live();
-                        let now_live = picture.is_live();
-                        self.c.target = picture;
-                        // A video's aspect comes from ffprobe; the build reports it.
-                        self.target_aspect = if now_live { None } else { self.c.target.aspect().ok() };
-                        if now_live {
-                            self.c.engine.mode = Mode::Swap;
-                            self.c.live.paused = false;
-                            if !was_live && self.c.physics == Physics::liquid() {
-                                self.c.physics = Physics::live();
+                        let rate = &mut self.c.engine.moves_per_sec;
+                        if matches!(picture, Picture::Drawing(_)) {
+                            if *rate == 0.0 {
+                                *rate = DRAWING_SWAPS_PER_SEC;
+                            }
+                        } else if *rate == DRAWING_SWAPS_PER_SEC {
+                            *rate = 0.0;
+                        }
+                        let (gain, usual) = (&mut self.c.engine.min_gain, EngineParams::default().min_gain);
+                        if picture.is_live() {
+                            if *gain == usual {
+                                *gain = STREAM_MIN_GAIN;
+                            }
+                        } else if *gain == STREAM_MIN_GAIN {
+                            *gain = usual;
+                        }
+                        let solve = (self.c.engine.cost.distance_weight, self.c.importance);
+                        if matches!(picture, Picture::Mobs(_)) {
+                            if self.blocks.is_empty() && self.blocks_rx.is_none() {
+                                self.load_blocks(blocks::find_jar());
+                            }
+                            if self.before_mobs.is_none() {
+                                self.before_mobs = Some(solve);
+                                (self.c.engine.cost.distance_weight, self.c.importance) = MOB_SOLVE;
+                            }
+                        } else if let Some(before) = self.before_mobs.take() {
+                            if solve == MOB_SOLVE {
+                                (self.c.engine.cost.distance_weight, self.c.importance) = before;
                             }
                         }
+                        self.c.source = picture;
+                    }
+                    Side::Target => self.c.target = picture,
+                }
+                // The grid has B's aspect, or A's under a drawn B. That of a
+                // stream comes from ffprobe; the build reports it.
+                let shape = match self.c.target {
+                    Picture::Drawing(_) => &self.c.source,
+                    _ => &self.c.target,
+                };
+                self.target_aspect = if shape.is_live() {
+                    None
+                } else {
+                    Session::aspect_of(&self.c.source, &self.c.target).ok()
+                };
+                self.c.live[which as usize].paused = false;
+                if self.moving() {
+                    self.c.engine.mode = Mode::Swap;
+                    if !was_moving && self.c.physics == Physics::liquid() {
+                        self.c.physics = Physics::live();
                     }
                 }
                 self.rebuild();
+            }
+            Action::Fill => {
+                self.drawing.fill(self.c.color);
+                self.redraw();
+            }
+            Action::Undo => {
+                self.drawing.undo();
+                self.redraw();
+            }
+            Action::ClearDrawing => {
+                self.drawing.clear();
+                self.redraw();
             }
             Action::HeadTo(target) => {
                 if let Some(s) = &mut self.session {
@@ -539,7 +760,14 @@ impl App {
             }
             Action::Replay => {
                 if let Some(s) = &mut self.session {
-                    s.replay();
+                    if s.drawn() == Some(Side::Source) {
+                        // Paint landed on elements that had already moved, so
+                        // only a new solve can start from the drawing itself.
+                        s.restart_from_scratch(self.c.engine);
+                        self.sent_params = self.c.engine;
+                    } else {
+                        s.replay();
+                    }
                     self.c.physics_paused = false;
                 }
             }
@@ -565,8 +793,8 @@ impl App {
                     Ok(r) => {
                         self.c.physics_paused = false;
                         match self.c.engine.mode {
-                            Mode::Exact => s.replay(),
-                            Mode::Swap => {
+                            Mode::Exact if s.drawn() != Some(Side::Source) => s.replay(),
+                            _ => {
                                 self.c.engine.paused = false;
                                 self.sent_params = self.c.engine;
                                 s.restart_from_scratch(self.c.engine);
@@ -587,17 +815,90 @@ impl App {
                 else {
                     return;
                 };
-                let dir = output_dir();
-                let path = dir.join(format!("teekas_pixel_{}.png", timestamp()));
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let saved = std::fs::create_dir_all(&dir)
-                        .map_err(|e| e.to_string())
-                        .and_then(|_| img.save(&path).map_err(|e| e.to_string()))
-                        .map(|_| path);
-                    let _ = tx.send(saved);
-                });
-                self.png_done = Some(rx);
+                let name = format!("teekas_pixel_{}.png", timestamp());
+                self.png_done = Some(save(name, move |path| img.save(path).map_err(|e| e.to_string())));
+            }
+        }
+    }
+
+    /// Nothing moves or gets computed, so the picture stays as it is.
+    fn idle(&self) -> bool {
+        let at_rest = |s: &Session| {
+            !s.is_live() && (s.sim.is_still() || self.c.physics_paused) && s.engine.status().converged
+        };
+        self.recording.is_none() && self.building.is_none() && self.session.as_ref().is_none_or(at_rest)
+    }
+
+    /// A or B keeps changing, so only the fast mode can follow it.
+    fn moving(&self) -> bool {
+        self.c.source.is_live() || self.c.target.is_live() || matches!(self.c.target, Picture::Drawing(_))
+    }
+
+    fn picture(&self, side: Side) -> &Picture {
+        match side {
+            Side::Source => &self.c.source,
+            Side::Target => &self.c.target,
+        }
+    }
+
+    /// Grid width for the current kind of elements.
+    fn width(&self) -> u32 {
+        if self.c.tiles.cuts(&self.c.source) {
+            self.c.cut_width
+        } else if matches!(self.c.source, Picture::Mobs(_)) {
+            self.c.mob_width
+        } else {
+            self.c.width
+        }
+    }
+
+    /// First detected camera, preferably one the other side does not use.
+    fn free_camera(&self, side: Side) -> Option<Picture> {
+        let other = match side {
+            Side::Source => &self.c.target,
+            Side::Target => &self.c.source,
+        };
+        let mut all = self.cameras.iter().map(|c| Picture::Camera(c.clone()));
+        all.clone().find(|c| c != other).or_else(|| all.next())
+    }
+
+    fn brush(&self) -> Brush {
+        Brush {
+            color: (!self.c.eraser).then_some(self.c.color),
+            radius: self.c.brush_size / 200.0,
+        }
+    }
+
+    /// Shows a drawing changed by something other than a new stroke.
+    fn redraw(&mut self) {
+        self.pen = None;
+        if let Some(s) = &mut self.session {
+            s.redraw(&self.drawing, self.c.engine);
+            self.sent_params = self.c.engine;
+        }
+    }
+
+    /// Carries the stroke on through `path`, in shares of the picture.
+    fn paint(&mut self, path: Vec<[f32; 2]>) {
+        if path.is_empty() {
+            self.pen = None;
+            return;
+        }
+        let brush = self.brush();
+        for at in path {
+            let from = match self.pen {
+                Some(from) => {
+                    self.drawing.extend(at);
+                    from
+                }
+                None => {
+                    self.drawing.begin(brush, at);
+                    at
+                }
+            };
+            self.pen = Some(at);
+            if let Some(s) = &mut self.session {
+                s.paint(brush, from, at);
             }
         }
     }
@@ -608,33 +909,22 @@ impl App {
         if let Some(s) = &mut self.session {
             s.sim.clear_record_view();
         }
-        let (tx, rx) = std::sync::mpsc::channel();
         let device = self.device.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(r.finish(&device));
-        });
-        self.video_done = Some(rx);
+        self.video_done = Some(in_background(move || r.finish(&device)));
     }
 
-    fn poll_video(&mut self) {
-        let Some(rx) = &self.video_done else { return };
-        if let Ok(result) = rx.try_recv() {
-            self.video_done = None;
-            self.message = Some(match result {
-                Ok(path) => (format!("{} {}", self.t("Video saved:", "Видео сохранено:"), path.display()), false),
-                Err(e) => (e, true),
-            });
-        }
-    }
-
-    fn poll_png(&mut self) {
-        let Some(rx) = &self.png_done else { return };
-        if let Ok(result) = rx.try_recv() {
-            self.png_done = None;
-            self.message = Some(match result {
-                Ok(path) => (format!("{} {}", self.t("Saved", "Сохранено:"), path.display()), false),
-                Err(e) => (e, true),
-            });
+    fn poll_saved(&mut self) {
+        let ru = self.c.ru;
+        for (job, done) in [
+            (&mut self.video_done, tr(ru, "Video saved:", "Видео сохранено:")),
+            (&mut self.png_done, tr(ru, "Saved", "Сохранено:")),
+            (&mut self.mobs_done, tr(ru, "Saved", "Сохранено:")),
+        ] {
+            match answer(job) {
+                Some(Ok(Ok(path))) => self.message = Some((format!("{done} {}", path.display()), false)),
+                Some(Ok(Err(e))) => self.message = Some((e, true)),
+                Some(Err(_)) | None => {}
+            }
         }
     }
 
@@ -643,23 +933,27 @@ impl App {
             return;
         };
         let target = *target;
-        match rx.try_recv() {
+        let picked = rx.try_recv();
+        if picked == Err(TryRecvError::Empty) {
+            return;
+        }
+        self.dialog = None;
+        match picked {
             Ok(Ok(Some(path))) => {
-                self.dialog = None;
                 let (which, picture) = match target {
-                    DialogTarget::SourceImage => (Which::Source, Picture::File(path)),
-                    DialogTarget::SourceFolder => (Which::Source, Picture::Folder(path)),
-                    DialogTarget::TargetVideo => (Which::Target, Picture::Video(path)),
-                    DialogTarget::TargetImage => (Which::Target, Picture::File(path)),
+                    DialogTarget::Jar => {
+                        self.load_blocks(Some(path));
+                        return;
+                    }
+                    DialogTarget::SourceImage => (Side::Source, Picture::File(path)),
+                    DialogTarget::SourceFolder => (Side::Source, Picture::from_folder(path)),
+                    DialogTarget::Video(side) => (side, Picture::Video(path)),
+                    DialogTarget::TargetImage => (Side::Target, Picture::File(path)),
                 };
                 self.apply(Action::Set(which, picture));
             }
-            Ok(Ok(None)) => self.dialog = None,
-            Ok(Err(e)) => {
-                self.dialog = None;
-                self.message = Some((e, true));
-            }
-            Err(_) => {}
+            Ok(Err(e)) => self.message = Some((e, true)),
+            Ok(Ok(None)) | Err(_) => {}
         }
     }
 
@@ -671,14 +965,14 @@ impl App {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
-        if dt > 0.0 {
+        if dt > 0.0 && dt < IDLE_FRAME.as_secs_f32() {
             self.fps = self.fps * 0.95 + (1.0 / dt) * 0.05;
         }
         self.poll_dialog();
         self.poll_cameras();
+        self.poll_blocks();
         self.poll_build();
-        self.poll_video();
-        self.poll_png();
+        self.poll_saved();
         if let Some(r) = &mut self.recording {
             r.collect(&self.device, false);
         }
@@ -701,6 +995,7 @@ impl App {
         let mut actions = Vec::new();
         let mut canvas = egui::Rect::NOTHING;
         let mut cam = CameraInput::default();
+        let drawing = self.session.as_ref().is_some_and(|s| s.drawn().is_some());
         let output = ctx.run(raw_input, |ctx| {
             egui::SidePanel::left("controls")
                 .resizable(false)
@@ -711,12 +1006,40 @@ impl App {
             egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
                 canvas = ui.max_rect();
                 let resp = ui.allocate_rect(canvas, egui::Sense::click_and_drag());
-                if resp.double_clicked() {
+                let panning = if drawing {
+                    resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle)
+                } else {
+                    resp.dragged()
+                };
+                if drawing {
+                    if resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()) {
+                        if self.pen.is_some() {
+                            // Every move since the last frame, so fast curves stay round.
+                            ui.input(|i| {
+                                cam.brush.extend(i.events.iter().filter_map(|e| match e {
+                                    egui::Event::PointerMoved(p) => Some(*p - canvas.min),
+                                    _ => None,
+                                }))
+                            });
+                        }
+                        cam.brush.extend(resp.interact_pointer_pos().map(|p| p - canvas.min));
+                    }
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+                        actions.push(Action::Undo);
+                    }
+                } else if resp.double_clicked() {
                     cam.reset = true;
                 }
-                if resp.dragged() {
+                if panning {
                     cam.pan = resp.drag_delta();
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if let (true, Some(at), Some(s)) = (drawing, resp.hover_pos(), &self.session) {
+                    ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                    let long = s.grid.width.max(s.grid.height) as f32;
+                    let radius = self.brush().radius * long * s.sim.pixels_per_cell() / ctx.pixels_per_point();
+                    let painter = ui.painter_at(canvas);
+                    painter.circle_stroke(at, radius + 1.0, (1.0, egui::Color32::BLACK));
+                    painter.circle_stroke(at, radius, (1.0, egui::Color32::WHITE));
                 } else if resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
@@ -733,6 +1056,16 @@ impl App {
         for a in actions {
             self.apply(a);
         }
+        let path = self.session.as_ref().map_or(Vec::new(), |s| {
+            let ppp = output.pixels_per_point;
+            let size = [s.grid.width as f32, s.grid.height as f32];
+            let to_share = |p: &egui::Vec2| {
+                let g = s.sim.grid_at([p.x * ppp, p.y * ppp]);
+                [g[0] / size[0], g[1] / size[1]]
+            };
+            cam.brush.iter().map(to_share).collect()
+        });
+        self.paint(path);
         // Changes that restart the solve wait while a slider is being dragged,
         // or every frame of the drag would start it over.
         let dragging = self.egui_ctx.input(|i| i.pointer.any_down());
@@ -745,11 +1078,14 @@ impl App {
             if !dragging {
                 s.set_importance(self.c.importance);
             }
-            if let Some((e, kept)) = s.take_live_failure() {
-                self.c.live = kept;
-                self.message = Some((e, true));
+            for side in [Side::Source, Side::Target] {
+                let opts = &mut self.c.live[side as usize];
+                if let Some((e, kept)) = s.take_live_failure(side) {
+                    *opts = kept;
+                    self.message = Some((e, true));
+                }
+                s.set_live_options(side, *opts);
             }
-            s.set_live_options(self.c.live);
             if let Some(e) = s.live_error() {
                 if self.message.as_ref().is_none_or(|(m, _)| m != &e) {
                     self.message = Some((e, true));
@@ -849,760 +1185,15 @@ impl App {
             }
         }
         frame.present();
+        if self.idle() {
+            let wanted = output.viewport_output.get(&egui::ViewportId::ROOT).map_or(IDLE_FRAME, |v| v.repaint_delay);
+            self.next_frame = now + wanted.min(IDLE_FRAME);
+        }
         for id in &output.textures_delta.free {
             self.egui_renderer.free_texture(id);
         }
     }
 
-    /// Options of a folder source; they apply on the next rebuild.
-    fn tile_settings(&mut self, ui: &mut egui::Ui) {
-        let ru = self.c.ru;
-        let t = &mut self.c.tiles;
-        ui.horizontal(|ui| {
-            ui.label(tr(ru, "Grid:", "Сетка:"));
-            ui.radio_value(&mut t.grid_by, GridBy::Count, tr(ru, "by picture count", "по числу картинок"));
-            ui.radio_value(&mut t.grid_by, GridBy::Width, tr(ru, "by width", "по ширине"));
-        });
-        ui.horizontal(|ui| {
-            ui.label(tr(ru, "Order:", "Порядок:"));
-            ui.radio_value(&mut t.order, Order::Random, tr(ru, "random", "случайно"));
-            ui.radio_value(&mut t.order, Order::Name, tr(ru, "by name", "по имени"));
-        })
-        .response
-        .on_hover_text(tr(
-            ru,
-            "How pictures lie in A, and which ones are repeated or left out when the grid has more or fewer slots than pictures. By name: the first are repeated, the last left out.",
-            "Как картинки лежат в A и какие повторяются или не входят, если мест в сетке больше или меньше, чем картинок. По имени: повторяются первые, не входят последние.",
-        ));
-        ui.horizontal(|ui| {
-            ui.label(tr(ru, "Zones:", "Зоны:"));
-            for z in 1..=4 {
-                ui.selectable_value(&mut t.zones, z, format!("{z}×{z}"));
-            }
-        })
-        .response
-        .on_hover_text(tr(
-            ru,
-            "A tile and a place in B are compared by the colours of this many zones: 1×1 only by the mean colour, 3×3 also by where the light and dark parts are. More zones: a sharper mosaic, a slower exact solve.",
-            "Плитка и место в B сравниваются по цветам стольких зон: 1×1 только по среднему цвету, 3×3 ещё и по тому, где светлые и тёмные части. Больше зон: чётче мозаика, дольше точный расчёт.",
-        ));
-        ui.horizontal(|ui| {
-            ui.label(tr(ru, "Tile:", "Плитка:"));
-            for px in [16, 32, 64, 128] {
-                ui.selectable_value(&mut t.tile_px, px, format!("{px}"));
-            }
-            ui.label("px");
-        });
-        let count = self
-            .target_aspect
-            .map(|a| Session::plan_grid(&self.c.source, a, self.c.width, *t, self.folder_count).len())
-            .map_or(self.folder_count, |slots| slots.min(self.folder_count));
-        let mb = tiles::atlas_bytes(count, t.tile_px) as f64 / (1 << 20) as f64;
-        ui.label(
-            egui::RichText::new(format!(
-                "{}: ~{mb:.0} {}",
-                tr(ru, "video memory for tiles", "видеопамять под плитки"),
-                tr(ru, "MB", "МБ")
-            ))
-            .weak(),
-        );
-    }
-
-    fn live_settings(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let ru = self.c.ru;
-        match self.c.target.clone() {
-            Picture::Camera(current) => {
-                ui.horizontal(|ui| {
-                    ui.label(tr(ru, "Device:", "Устройство:"));
-                    egui::ComboBox::from_id_salt("camera_device")
-                        .selected_text(&current)
-                        .width(190.0)
-                        .show_ui(ui, |ui| {
-                            if self.cameras.is_empty() {
-                                let _ = ui.selectable_label(true, &current);
-                            } else {
-                                for cam in &self.cameras {
-                                    if ui.selectable_label(cam == &current, cam).clicked()
-                                        && cam != &current
-                                    {
-                                        actions.push(Action::Set(
-                                            Which::Target,
-                                            Picture::Camera(cam.clone()),
-                                        ));
-                                    }
-                                }
-                            }
-                        });
-                    if ui
-                        .add_enabled(self.cameras_rx.is_none(), egui::Button::new("↻"))
-                        .on_hover_text(tr(ru, "Refresh camera list", "Обновить список камер"))
-                        .clicked()
-                    {
-                        actions.push(Action::RefreshCameras);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.c.live.mirror, tr(ru, "mirror", "зеркально"));
-                    ui.checkbox(&mut self.c.live.paused, tr(ru, "freeze frame", "стоп-кадр"));
-                });
-            }
-            Picture::Video(_) => {
-                ui.horizontal(|ui| {
-                    let pause_label = if self.c.live.paused {
-                        tr(ru, "▶ Play video", "▶ Играть видео")
-                    } else {
-                        tr(ru, "⏸ Pause video", "⏸ Пауза видео")
-                    };
-                    if ui.button(pause_label).clicked() {
-                        self.c.live.paused = !self.c.live.paused;
-                    }
-                    ui.checkbox(&mut self.c.live.looping, tr(ru, "loop", "повтор"));
-                });
-                ui.add(
-                    egui::Slider::new(&mut self.c.live.speed, 0.25..=2.0)
-                        .logarithmic(true)
-                        .suffix("×")
-                        .text(tr(ru, "video speed", "скорость видео")),
-                );
-            }
-            _ => {}
-        }
-        if self.c.width > 256 {
-            ui.label(
-                egui::RichText::new(tr(
-                    ru,
-                    "Tip: width 64–200 tracks live video much more smoothly",
-                    "Совет: для плавного живого видео лучше ширина 64–200",
-                ))
-                .weak(),
-            );
-        }
-    }
-
-    fn panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        let ru = self.c.ru;
-        ui.spacing_mut().slider_width = 150.0;
-        ui.horizontal(|ui| {
-            ui.heading("TeekasPixel");
-            ui.add_space(12.0);
-            ui.selectable_value(&mut self.c.ru, true, "RU");
-            ui.selectable_value(&mut self.c.ru, false, "EN");
-        });
-        ui.label(
-            egui::RichText::new(tr(
-                ru,
-                "Nothing is drawn or erased: the pixels of A only move to build B.",
-                "Ничего не рисуется и не стирается: пиксели A только перелетают, собирая B.",
-            ))
-            .weak(),
-        );
-        ui.add_space(6.0);
-
-        let busy = self.dialog.is_some();
-        egui::CollapsingHeader::new(tr(ru, "Pictures", "Картинки"))
-            .default_open(true)
-            .show(ui, |ui| {
-                for (which, label, current) in [
-                    (
-                        Which::Source,
-                        tr(ru, "From (A):", "Из чего (A):"),
-                        self.c.source.clone(),
-                    ),
-                    (
-                        Which::Target,
-                        tr(ru, "Into (B):", "Во что (B):"),
-                        self.c.target.clone(),
-                    ),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.label(label);
-                        ui.strong(current.label(ru));
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(!busy, egui::Button::new(tr(ru, "File…", "Файл…")))
-                            .clicked()
-                        {
-                            actions.push(Action::Pick(which));
-                        }
-                        if which == Which::Target {
-                            if ui
-                                .add_enabled(!busy, egui::Button::new(tr(ru, "Video…", "Видео…")))
-                                .on_hover_text(tr(
-                                    ru,
-                                    "Stream a video file frame by frame as a live target (needs ffmpeg in PATH)",
-                                    "Потоковое видео как живая цель: пиксели перетекают за кадрами (нужен ffmpeg в PATH)",
-                                ))
-                                .clicked()
-                            {
-                                actions.push(Action::PickVideo);
-                            }
-                            let scanning = self.cameras_rx.is_some();
-                            if ui
-                                .add_enabled(!scanning, egui::Button::new(tr(ru, "Webcam", "Камера")))
-                                .on_hover_text(tr(
-                                    ru,
-                                    "Capture your webcam as a live target (needs ffmpeg in PATH)",
-                                    "Вебкамера как живая цель в реальном времени (нужен ffmpeg в PATH)",
-                                ))
-                                .clicked()
-                            {
-                                actions.push(Action::PickCamera);
-                            }
-                            if scanning {
-                                ui.spinner();
-                            }
-                        }
-                        if ui.button(tr(ru, "Gradient", "Градиент")).clicked() {
-                            actions.push(Action::Set(which, Picture::Gradient));
-                        }
-                        if ui.button(tr(ru, "Built-in", "Встроенная")).clicked() {
-                            actions.push(Action::Set(which, Picture::Builtin));
-                        }
-                        if which == Which::Source
-                            && ui
-                                .add_enabled(!busy, egui::Button::new(tr(ru, "Folder…", "Папка…")))
-                                .on_hover_text(tr(
-                                    ru,
-                                    "Every picture in the folder becomes a tile that flies into place",
-                                    "Каждая картинка из папки становится плиткой, которая летит на своё место",
-                                ))
-                                .clicked()
-                        {
-                            actions.push(Action::PickFolder);
-                        }
-                    });
-                }
-                if self.c.target.is_live() {
-                    ui.add_space(4.0);
-                    self.live_settings(ui, actions);
-                }
-                let folder = matches!(self.c.source, Picture::Folder(_));
-                if folder {
-                    ui.add_space(4.0);
-                    self.tile_settings(ui);
-                }
-                ui.add_space(4.0);
-                if !folder || self.c.tiles.grid_by == GridBy::Width {
-                    let max = if folder { crate::session::MAX_TILE_SIDE } else { MAX_SIDE };
-                    ui.add(
-                        egui::Slider::new(&mut self.c.width, 8..=max)
-                            .logarithmic(true)
-                            .text(tr(ru, "grid width", "ширина сетки")),
-                    );
-                }
-                if let Some(g) = self
-                    .target_aspect
-                    .map(|a| Session::plan_grid(&self.c.source, a, self.c.width, self.c.tiles, self.folder_count))
-                {
-                    let applied = self.session.as_ref().is_some_and(|s| s.grid == g);
-                    ui.label(format!(
-                        "{} × {} = {} {}{}",
-                        g.width,
-                        g.height,
-                        g.len(),
-                        if folder { tr(ru, "tiles", "плиток") } else { tr(ru, "pixels", "пикселей") },
-                        if applied {
-                            ""
-                        } else {
-                            tr(ru, "  (not applied)", "  (не применено)")
-                        }
-                    ));
-                    if folder {
-                        let (n, slots) = (self.folder_count, g.len());
-                        let note = match slots.cmp(&n) {
-                            std::cmp::Ordering::Greater => format!(
-                                "{n} {}, {} {}",
-                                tr(ru, "pictures", "картинок"),
-                                slots - n,
-                                tr(ru, "repeated", "повторятся")
-                            ),
-                            std::cmp::Ordering::Less => format!(
-                                "{n} {}, {} {}",
-                                tr(ru, "pictures", "картинок"),
-                                n - slots,
-                                tr(ru, "left out", "не войдут")
-                            ),
-                            std::cmp::Ordering::Equal => format!("{n} {}", tr(ru, "pictures, each once", "картинок, каждая по разу")),
-                        };
-                        ui.label(egui::RichText::new(note).weak());
-                    }
-                }
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(tr(ru, "⟲ Rebuild from scratch", "⟲ Пересобрать заново"))
-                        .clicked()
-                    {
-                        actions.push(Action::Rebuild);
-                    }
-                    if self.building.is_some() {
-                        ui.spinner();
-                        ui.label(tr(ru, "loading…", "загрузка…"));
-                    }
-                });
-            });
-
-        let heading_to_target = self.session.as_ref().is_none_or(|s| s.heading_to_target);
-        egui::CollapsingHeader::new(tr(ru, "Direction", "Направление"))
-            .default_open(true)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(
-                            heading_to_target,
-                            tr(ru, "▶ Build B", "▶ Собрать B"),
-                        )
-                        .clicked()
-                    {
-                        actions.push(Action::HeadTo(true));
-                    }
-                    if ui
-                        .selectable_label(
-                            !heading_to_target,
-                            tr(ru, "◀ Back to A", "◀ Вернуть A"),
-                        )
-                        .clicked()
-                    {
-                        actions.push(Action::HeadTo(false));
-                    }
-                    if ui
-                        .add_enabled(
-                            self.session.is_some(),
-                            egui::Button::new(tr(ru, "⟳ Replay", "⟳ Заново")),
-                        )
-                        .on_hover_text(tr(
-                            ru,
-                            "Resets pixels to the start of this transition and plays the morph cleanly toward the current assignment (without re-solving).",
-                            "Возвращает пиксели в начало текущего перехода и чисто проигрывает превращение к уже найденному решению (без пересчёта).",
-                        ))
-                        .clicked()
-                    {
-                        actions.push(Action::Replay);
-                    }
-                });
-            });
-
-        egui::CollapsingHeader::new(tr(ru, "Assignment", "Кто куда летит")).default_open(true).show(ui, |ui| {
-            let n = self.session.as_ref().map_or(0, |s| s.grid.len());
-            let dim = self.session.as_ref().map_or(3, Session::dim);
-            let live_target = self.c.target.is_live();
-            ui.radio_value(&mut self.c.engine.mode, Mode::Swap, tr(ru, "Fast: parallel swaps", "Быстрый: параллельные обмены"));
-            ui.add_enabled_ui(!live_target, |ui| {
-                ui.radio_value(&mut self.c.engine.mode, Mode::Exact, tr(ru, "Exact: Hungarian method", "Точный: венгерский алгоритм"))
-                    .on_disabled_hover_text(tr(
-                        ru,
-                        "Live video and webcam targets always use fast parallel swaps",
-                        "Для живого видео и вебкамеры всегда используется быстрый режим",
-                    ));
-            });
-            let est = exact_estimate_secs(n, dim);
-            if !live_target && est > EXACT_WARN_SECS {
-                let color = if est > 3600.0 { egui::Color32::from_rgb(240, 110, 110) } else { egui::Color32::from_rgb(235, 190, 90) };
-                ui.colored_label(
-                    color,
-                    format!(
-                        "⚠ {} ~{}",
-                        tr(ru, "exact solve for this size takes", "точный расчёт для этого размера займёт"),
-                        human_duration(est, ru)
-                    ),
-                )
-                .on_hover_text(tr(
-                    ru,
-                    "Rough estimate for a typical picture; the time grows with the cube of the pixel count. Switching back to the fast mode stops it.",
-                    "Грубая оценка для обычной картинки; время растёт как куб числа пикселей. Переключение на быстрый режим прерывает расчёт.",
-                ));
-            }
-            let grid = self.session.as_ref().map(|s| s.grid).or_else(|| {
-                self.target_aspect
-                    .map(|a| Session::plan_grid(&self.c.source, a, self.c.width, self.c.tiles, self.folder_count))
-            });
-            let mut relative = self.c.engine.cost.relative;
-            if ui
-                .checkbox(&mut relative, tr(ru, "scale with the picture", "относительно размера картинки"))
-                .on_hover_text(tr(
-                    ru,
-                    "On: distance penalty and swap radius are measured in parts of the picture, and swaps/s is given as for a 128×128 grid and grows with the pixel count, so all of them act alike at any grid size. Off: in pixels and plain swaps per second. Switching converts the values so nothing changes right now.",
-                    "Вкл: штраф за расстояние и радиус обмена считаются в долях картинки, а перестановки/с задаются как для сетки 128×128 и растут с числом пикселей, поэтому всё действует одинаково при любом размере сетки. Выкл: в пикселях и в настоящих перестановках в секунду. При переключении значения пересчитываются, и сейчас ничего не меняется.",
-                ))
-                .changed()
-            {
-                let grid = grid.unwrap_or(teekas_pixel_core::Grid::new(128, 128));
-                self.c.engine = self.c.engine.with_relative(relative, grid);
-            }
-            ui.horizontal(|ui| {
-                ui.label(tr(ru, "Distance law:", "Штраф пути:"));
-                let mut law = self.c.engine.cost.law;
-                let changed = ui
-                    .radio_value(&mut law, DistanceLaw::Quartic, tr(ru, "d⁴ (local flow)", "d⁴ (поток)"))
-                    .on_hover_text(tr(
-                        ru,
-                        "Quartic (d⁴): short hops are nearly free, while cross-picture flights are heavily penalized — keeps movement local so the image melts in place instead of turning into noise.",
-                        "Четвёртая степень (d⁴): короткие сдвиги почти бесплатны, а перелёты через всю картинку сильно штрафуются — пиксели перетекают локально без «песка» в середине перехода.",
-                    ))
-                    .changed()
-                    | ui
-                        .radio_value(&mut law, DistanceLaw::Quadratic, tr(ru, "d² (classic)", "d² (обычный)"))
-                        .on_hover_text(tr(
-                            ru,
-                            "Quadratic (d²): classic L2 optimal transport with non-crossing straight paths.",
-                            "Квадратичный (d²): классический оптимальный транспорт с непересекающимися траекториями.",
-                        ))
-                        .changed();
-                if changed {
-                    self.c.engine.cost = self.c.engine.cost.with_law(law);
-                }
-            });
-            ui.add(
-                egui::Slider::new(&mut self.c.engine.cost.distance_weight, 0.0..=100.0)
-                    .logarithmic(true)
-                    .smallest_positive(0.001)
-                    .text(tr(ru, "distance penalty", "штраф за расстояние")),
-            )
-            .on_hover_text(tr(ru,
-                "Higher: pixels prefer short hops to near neighbours. Lower: truer colours, longer flights.",
-                "Больше: пиксели меняются с ближайшими соседями. Меньше: точнее цвета, но дальше полёт.",
-            ));
-            ui.add(
-                egui::Slider::new(&mut self.c.importance, 0.0..=1.0).text(tr(ru, "importance map", "карта важности")),
-            )
-            .on_hover_text(tr(
-                ru,
-                "Colour accuracy matters more on edges and details, less on flat areas: background pixels stay put, only what forms the new shapes moves.",
-                "Точность цвета важнее на контурах и деталях, меньше на ровных участках: фон остаётся на месте, двигается только то, что формирует новые формы.",
-            ));
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Slider::new(&mut self.c.engine.moves_per_sec, 0.0..=10_000_000.0)
-                        .logarithmic(true)
-                        .smallest_positive(1.0)
-                        .text(tr(ru, "swaps/s", "перестановок/с")),
-                )
-                .on_hover_text(tr(
-                    ru,
-                    "Speed limit for a slow, watchable transformation (0 = no limit). The most useful swaps go first. In exact mode the finished solution is applied at this pace. When scaling with the picture: as for a 128×128 grid, more on bigger ones.",
-                    "Ограничение скорости для медленного красивого превращения (0 = без ограничения). Самые полезные перестановки идут первыми. В точном режиме готовое решение применяется с этой скоростью. Если «относительно размера»: как для сетки 128×128, на больших больше.",
-                ));
-                if let (true, Some(g)) = (self.c.engine.cost.relative && self.c.engine.moves_per_sec > 0.0, grid) {
-                    ui.label(egui::RichText::new(format!("= {}", human(self.c.engine.swaps_per_sec(g) as f64))).weak());
-                }
-            });
-            if self.c.engine.mode == Mode::Swap {
-                ui.horizontal(|ui| {
-                    let engine = &mut self.c.engine;
-                    let radius = if engine.cost.relative {
-                        egui::Slider::new(&mut engine.max_radius, 0.0..=100.0)
-                            .logarithmic(true)
-                            .smallest_positive(0.1)
-                            .suffix(" %")
-                    } else {
-                        egui::Slider::new(&mut engine.max_radius, 0.0..=MAX_SIDE as f32)
-                            .logarithmic(true)
-                            .smallest_positive(1.0)
-                            .integer()
-                    };
-                    ui.add(radius.text(tr(ru, "swap radius", "радиус обмена")))
-                        .on_hover_text(tr(
-                            ru,
-                            "Pixels only swap with partners at most this far away (0 = any), so changes spread locally. In percent of the picture's long side, or in pixels when not scaling with the picture.",
-                            "Пиксели меняются только с партнёрами не дальше этого расстояния (0 = любое), изменения расходятся локально. В процентах длинной стороны картинки или в пикселях, если не «относительно размера».",
-                        ));
-                    if let (true, Some(g)) = (self.c.engine.cost.relative && self.c.engine.max_radius > 0.0, grid) {
-                        ui.label(egui::RichText::new(format!("= {}", self.c.engine.radius_slots(g))).weak());
-                    }
-                });
-                ui.add(
-                    egui::Slider::new(&mut self.c.engine.min_gain, 0.0..=0.5)
-                        .logarithmic(true)
-                        .smallest_positive(1e-5)
-                        .text(tr(ru, "stop threshold", "порог остановки")),
-                )
-                .on_hover_text(tr(
-                    ru,
-                    "A swap is only made if it lowers the cost by more than this (0 = keep polishing). Higher stops sooner once only tiny tweaks remain.",
-                    "Обмен засчитывается, только если снижает штраф больше чем на это значение (0 = улучшать без остановки). Выше — быстрее останавливается, когда остались только мелкие поправки.",
-                ));
-                ui.checkbox(&mut self.c.engine.anneal, tr(ru, "annealing (more exact)", "отжиг (точнее)")).on_hover_text(tr(
-                    ru,
-                    "Each new solve starts by sometimes accepting worse swaps, cooling down. Fixes stray pixels a single swap can't.",
-                    "Каждый новый подбор сначала иногда принимает худшие обмены, постепенно остывая. Убирает застрявшие пиксели, которые одним обменом не исправить.",
-                ));
-            }
-            ui.checkbox(&mut self.c.engine.paused, tr(ru, "pause solver", "пауза подбора"));
-
-            if let Some(s) = &self.session {
-                let st = s.engine.status();
-                ui.horizontal(|ui| {
-                    if st.finishing {
-                        if ui.button(tr(ru, "▶ Keep going", "▶ Продолжай")).clicked() {
-                            actions.push(Action::Finish(false));
-                        }
-                    } else if ui
-                        .button(tr(ru, "⏹ Wrap up", "⏹ Заканчивай"))
-                        .on_hover_text(tr(
-                            ru,
-                            "Swaps must gain more and more to be made: small ones stop first, then all of them, and the pixels settle into a clean picture. A slow exact reveal completes at once.",
-                            "Обмены должны давать всё больший выигрыш: сначала прекращаются мелкие, потом все, и пиксели встают в чистую картинку. Медленное открытие точного решения завершается сразу.",
-                        ))
-                        .clicked()
-                    {
-                        actions.push(Action::Finish(true));
-                    }
-                });
-                if st.exact_running {
-                    let done = s.engine.exact_progress() as f64 / st.exact_total.max(1) as f64;
-                    let elapsed = st.exact_started.map_or(0.0, |t| t.elapsed().as_secs_f64());
-                    if self.exact_samples.last().is_some_and(|l| l.0 > elapsed) {
-                        self.exact_samples.clear();
-                    }
-                    if self.exact_samples.last().is_none_or(|l| elapsed - l.0 >= 0.25) {
-                        self.exact_samples.push((elapsed, done));
-                    }
-                    let left = match eta_secs(&self.exact_samples) {
-                        Some(left) => human_duration(left, ru),
-                        None => human_duration((exact_estimate_secs(n, dim) - elapsed).max(0.0), ru),
-                    };
-                    ui.add(egui::ProgressBar::new(done as f32).text(format!(
-                        "{:.1}%  {}  · {} ~{left}",
-                        done * 100.0,
-                        human_duration(elapsed, ru),
-                        tr(ru, "left", "осталось"),
-                    )));
-                }
-                egui::Grid::new("stats").num_columns(2).show(ui, |ui| {
-                    ui.label(tr(ru, "total cost", "суммарный штраф"));
-                    ui.label(format!("{:.2}", st.cost));
-                    ui.end_row();
-                    if self.c.engine.mode == Mode::Swap {
-                        ui.label(tr(ru, "pairs tested/s", "проверок пар/с"));
-                        ui.label(human(st.attempted_per_sec));
-                        ui.end_row();
-                        ui.label(tr(ru, "swaps made/s", "обменов/с"));
-                        ui.label(human(st.accepted_per_sec));
-                        ui.end_row();
-                    } else if let Some(t) = st.last_exact_secs {
-                        ui.label(tr(ru, "last exact solve", "последний расчёт"));
-                        ui.label(human_duration(t as f64, ru));
-                        ui.end_row();
-                    }
-                    if st.reveal_left > 0 {
-                        ui.label(tr(ru, "swaps left", "осталось перестановок"));
-                        ui.label(human(st.reveal_left as f64));
-                        ui.end_row();
-                    }
-                    if s.is_live() {
-                        ui.label(tr(ru, "video frames", "кадров видео"));
-                        ui.label(format!("{}", s.live_frames()));
-                        ui.end_row();
-                    }
-                    ui.label(tr(ru, "state", "состояние"));
-                    ui.label(if st.exact_running {
-                        tr(ru, "solving", "считает")
-                    } else if st.finishing && !st.converged {
-                        tr(ru, "wrapping up", "заканчивает")
-                    } else if st.annealing && self.c.engine.mode == Mode::Swap {
-                        tr(ru, "annealing", "отжиг")
-                    } else if st.converged {
-                        tr(ru, "settled", "сошёлся")
-                    } else {
-                        tr(ru, "improving", "улучшает")
-                    });
-                    ui.end_row();
-                });
-            }
-        });
-
-        egui::CollapsingHeader::new(tr(ru, "Physics", "Физика"))
-            .default_open(true)
-            .show(ui, |ui| {
-                let p = &mut self.c.physics;
-                ui.horizontal(|ui| {
-                    ui.label(tr(ru, "Preset:", "Пресет:"));
-                    if ui
-                        .selectable_label(*p == Physics::liquid(), tr(ru, "Liquid", "Жидкость"))
-                        .clicked()
-                    {
-                        *p = Physics::liquid();
-                    }
-                    if ui
-                        .selectable_label(*p == Physics::classic(), tr(ru, "Classic", "Классика"))
-                        .clicked()
-                    {
-                        *p = Physics::classic();
-                    }
-                    if ui
-                        .selectable_label(*p == Physics::live(), tr(ru, "Live video", "Живое видео"))
-                        .clicked()
-                    {
-                        *p = Physics::live();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(tr(ru, "Magnet:", "Магнит:"));
-                    ui.radio_value(&mut p.magnet, MagnetMode::Melt, tr(ru, "Melt (t³)", "Плавление (t³)"))
-                        .on_hover_text(tr(
-                            ru,
-                            "Starts gentle and ramps up cubically (t³) while pulling farther pixels harder: the picture melts into swirling streams before snapping into B.",
-                            "Начинает мягко и нарастает по кубу времени (t³), сильнее тянет дальние пиксели: картинка сначала «плавится» в потоки, а потом резко собирается в B.",
-                        ));
-                    ui.radio_value(&mut p.magnet, MagnetMode::Linear, tr(ru, "Constant", "Постоянный"))
-                        .on_hover_text(tr(
-                            ru,
-                            "Constant linear spring toward each pixel's target from the very first frame.",
-                            "Постоянная линейная пружина к цели каждого пикселя с самого первого кадра.",
-                        ));
-                });
-                if p.magnet == MagnetMode::Melt {
-                    ui.add(
-                        egui::Slider::new(&mut p.ramp, 0.03..=0.5)
-                            .logarithmic(true)
-                            .text(tr(ru, "melt ramp", "разгон магнита")),
-                    )
-                    .on_hover_text(tr(
-                        ru,
-                        "How quickly the magnet builds up: lower = longer dramatic melt before snapping, higher = faster transition.",
-                        "Скорость нарастания магнита: меньше — дольше и плавнее «плавление» перед сборкой, больше — быстрее переход.",
-                    ));
-                }
-                ui.add(
-                    egui::Slider::new(&mut p.attraction, 0.1..=50.0)
-                        .logarithmic(true)
-                        .text(tr(ru, "magnet strength", "сила магнита")),
-                );
-                ui.add(egui::Slider::new(&mut p.viscosity, 0.0..=30.0).text(tr(
-                    ru,
-                    "viscosity",
-                    "вязкость",
-                )));
-                ui.add(
-                    egui::Slider::new(&mut p.max_speed, 0.02..=3.0)
-                        .logarithmic(true)
-                        .text(tr(ru, "max speed", "макс. скорость")),
-                );
-                ui.add(egui::Slider::new(&mut p.repulsion, 0.0..=200.0).text(tr(
-                    ru,
-                    "personal space",
-                    "личное пространство",
-                )));
-                ui.add(egui::Slider::new(&mut p.radius, 0.1..=1.0).text(tr(
-                    ru,
-                    "its radius",
-                    "его радиус",
-                )));
-                ui.add(
-                    egui::Slider::new(&mut p.alignment, 0.0..=150.0)
-                        .logarithmic(true)
-                        .smallest_positive(0.5)
-                        .text(tr(ru, "flocking", "стайность")),
-                );
-                ui.add(egui::Slider::new(&mut p.sidestep, 0.0..=1.5).text(tr(
-                    ru,
-                    "sidestep",
-                    "объезд справа",
-                )));
-                ui.add(egui::Slider::new(&mut p.wall, 0.0..=300.0).text(tr(ru, "walls", "стенки")));
-                ui.add(egui::Slider::new(&mut p.jitter, 0.0..=200.0).text(tr(
-                    ru,
-                    "unstick kick",
-                    "пинок слипшихся",
-                )));
-                ui.add(
-                    egui::Slider::new(&mut self.c.time_scale, 0.05..=4.0)
-                        .logarithmic(true)
-                        .text(tr(ru, "time speed", "скорость времени")),
-                );
-                ui.horizontal(|ui| {
-                    ui.checkbox(
-                        &mut self.c.physics_paused,
-                        tr(ru, "pause (Space)", "пауза (пробел)"),
-                    );
-                    if ui.button(tr(ru, "Reset", "Сбросить")).clicked() {
-                        self.c.physics = Physics::default();
-                        self.c.time_scale = 1.0;
-                    }
-                });
-            });
-
-        egui::CollapsingHeader::new(tr(ru, "View", "Вид"))
-            .default_open(true)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.radio_value(
-                        &mut self.c.render,
-                        RenderMode::Voronoi,
-                        tr(ru, "Voronoi", "Вороной"),
-                    );
-                    ui.radio_value(
-                        &mut self.c.render,
-                        RenderMode::Dots,
-                        if matches!(self.c.source, Picture::Folder(_)) {
-                            tr(ru, "Squares", "Квадраты")
-                        } else {
-                            tr(ru, "Dots", "Точки")
-                        },
-                    );
-                });
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(self.png_done.is_none(), egui::Button::new(tr(ru, "Save PNG", "Сохранить PNG")))
-                        .clicked()
-                    {
-                        actions.push(Action::Save);
-                    }
-                    if ui.button(tr(ru, "Reset camera", "Сбросить камеру")).clicked() {
-                        actions.push(Action::ResetCamera);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if let Some(r) = &self.recording {
-                        let secs = r.seconds() as u64;
-                        let label = format!("⏹ {} {}:{:02}", tr(ru, "Stop", "Стоп"), secs / 60, secs % 60);
-                        if ui.button(egui::RichText::new(label).color(egui::Color32::from_rgb(240, 110, 110))).clicked() {
-                            actions.push(Action::Record(false));
-                        }
-                    } else {
-                        let ready = self.session.is_some() && self.video_done.is_none() && self.building.is_none();
-                        let button = ui
-                            .add_enabled(ready, egui::Button::new(tr(ru, "⏺ Record video", "⏺ Записать видео")))
-                            .on_hover_text(tr(
-                                ru,
-                                "Records the generated picture itself (without camera zoom or borders) to an mp4 next to the program through ffmpeg. In exact mode it replays the computed animation; in fast mode it restarts generation from scratch. Stops only when you click Stop. Needs ffmpeg in PATH.",
-                                "Записывает саму картинку (без зума камеры и чёрных полей) в mp4 рядом с программой через ffmpeg. В точном режиме заново проигрывает готовое решение, в быстром — начинает генерацию заново. Останавливается только по кнопке «Стоп». Нужен ffmpeg в PATH.",
-                            ))
-                            .on_disabled_hover_text(if self.video_done.is_some() {
-                                tr(ru, "Waiting for the previous video to be written", "Ждёт, пока запишется предыдущее видео")
-                            } else {
-                                tr(ru, "Waiting for the picture to load", "Ждёт загрузки картинки")
-                            });
-                        if button.clicked() {
-                            actions.push(Action::Record(true));
-                        }
-                    }
-                    if self.video_done.is_some() {
-                        ui.spinner();
-                        ui.label(tr(ru, "writing video…", "запись видео…"));
-                    }
-                });
-                ui.label(
-                    egui::RichText::new(tr(
-                        ru,
-                        "Wheel: zoom · drag: move · double click: whole picture",
-                        "Колесо: приблизить · перетаскивание: сдвиг · двойной клик: вся картинка",
-                    ))
-                    .weak(),
-                );
-                ui.label(egui::RichText::new(format!("{:.0} FPS", self.fps)).weak());
-            });
-
-        if let Some((msg, error)) = &self.message {
-            ui.add_space(6.0);
-            let color = if *error {
-                egui::Color32::from_rgb(240, 110, 110)
-            } else {
-                egui::Color32::from_rgb(130, 200, 140)
-            };
-            ui.colored_label(color, msg);
-        }
-    }
 }
 
 fn tr<'a>(ru: bool, en: &'a str, ru_text: &'a str) -> &'a str {
@@ -1610,52 +1201,5 @@ fn tr<'a>(ru: bool, en: &'a str, ru_text: &'a str) -> &'a str {
         ru_text
     } else {
         en
-    }
-}
-
-/// Time left in an exact solve. Elapsed time grows like `done^p` with `p`
-/// between ~1.5 and ~2.5 depending on the picture, so `p` is fitted from now
-/// and the moment half as much time had passed.
-fn eta_secs(samples: &[(f64, f64)]) -> Option<f64> {
-    let &(t, r) = samples.last()?;
-    if r < 0.05 || t < 2.0 {
-        return None;
-    }
-    let &(t0, r0) = samples.get(samples.partition_point(|s| s.0 < t / 2.0))?;
-    if r0 <= 0.0 || r0 >= r {
-        return None;
-    }
-    let p = ((t / t0).ln() / (r / r0).ln()).clamp(1.0, 3.0);
-    Some(t / r.powf(p) - t)
-}
-
-fn human_duration(secs: f64, ru: bool) -> String {
-    let units: [(f64, &str, &str); 6] = [
-        (365.25 * 86400.0, "years", "лет"),
-        (86400.0, "days", "дн"),
-        (3600.0, "h", "ч"),
-        (60.0, "min", "мин"),
-        (1.0, "s", "с"),
-        (0.0, "s", "с"),
-    ];
-    let (size, en, r) = units.iter().copied().find(|(size, ..)| secs >= *size).unwrap_or(units[5]);
-    let value = if size > 0.0 { secs / size } else { secs };
-    let name = if ru { r } else { en };
-    if value >= 100.0 {
-        format!("{} {name}", human(value))
-    } else if value >= 10.0 || size <= 1.0 {
-        format!("{value:.0} {name}")
-    } else {
-        format!("{value:.1} {name}")
-    }
-}
-
-fn human(v: f64) -> String {
-    if v >= 1e6 {
-        format!("{:.1} M", v / 1e6)
-    } else if v >= 1e3 {
-        format!("{:.1} k", v / 1e3)
-    } else {
-        format!("{v:.0}")
     }
 }

@@ -27,15 +27,25 @@ struct SimParams {
     age: f32,
     ramp: f32,
     sidestep: f32,
+    turning: u32,
     _pad0: f32,
     _pad1: f32,
-    _pad2: f32,
 }
 
 // Max neighbours looked at per cell; a crowded cell's extra particles are
 // not seen for that step.
 const CELL_CAP: u32 = 12u;
 const MAGNET_MELT: u32 = 0u;
+// Slower than this, slots per second, an element counts as standing.
+const STANDING: f32 = 0.4;
+// Radians per second.
+const TURN_RATE: f32 = 10.5;
+// Nobody can see an element move that is this close to its slot, in slots, and
+// this slow, in slots per second.
+const AT_REST: f32 = 0.005;
+// Radians it may still have to turn.
+const TURNED: f32 = 0.01;
+const TAU: f32 = 6.2831853;
 
 @group(0) @binding(0) var<uniform> P: SimParams;
 @group(0) @binding(1) var<storage, read_write> particles: array<Particle>;
@@ -45,6 +55,12 @@ const MAGNET_MELT: u32 = 0u;
 // Per-cell counts, scanned in place into cell starts; entry n ends the last cell.
 @group(0) @binding(5) var<storage, read_write> cell_start: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> rank: array<u32>;
+
+// Per element where it should face in its slot, then where each faces now.
+@group(0) @binding(7) var<storage, read_write> headings: array<f32>;
+
+// 1 once any element is not at rest.
+@group(0) @binding(8) var<storage, read_write> motion: atomic<u32>;
 
 fn index(gid: vec3<u32>, nwg: vec3<u32>) -> u32 {
     return gid.x + gid.y * nwg.x * 256u;
@@ -60,6 +76,22 @@ fn hash(x: u32) -> u32 {
     var v = x * 747796405u + 2891336453u;
     v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
     return (v >> 22u) ^ v;
+}
+
+// Elements face where they run, and their own way once they are there. Returns
+// how far the element still had to turn.
+fn turn(id: u32, v: vec2<f32>, dist_goal: f32) -> f32 {
+    let now = headings[P.n + id];
+    var aim = now;
+    if (length(v) > STANDING) {
+        aim = atan2(v.x, -v.y);
+    } else if (dist_goal < 0.5) {
+        aim = headings[id];
+    }
+    let left = (aim - now) - TAU * round((aim - now) / TAU);
+    let most = TURN_RATE * P.dt;
+    headings[P.n + id] = now + clamp(left, -most, most);
+    return abs(left);
 }
 
 // slot -> element map from the solver becomes element -> slot.
@@ -205,4 +237,7 @@ fn integrate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
     p = clamp(p, vec2<f32>(0.0), vec2<f32>(w, h));
 
     particles[i] = Particle(p, pack2x16float(v), me.id);
+    var moving = max(length(v), distance(p, goal)) > AT_REST;
+    if (P.turning != 0u) { moving = turn(me.id, v, dist_goal) > TURNED || moving; }
+    if (moving) { atomicStore(&motion, 1u); }
 }

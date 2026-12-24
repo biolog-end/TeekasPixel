@@ -12,6 +12,7 @@ enum Kind {
     Image,
     Video,
     Folder,
+    Jar,
 }
 
 pub fn open_image(owner: usize, title: &'static str) -> Receiver<Picked> {
@@ -24,6 +25,10 @@ pub fn open_video(owner: usize, title: &'static str) -> Receiver<Picked> {
 
 pub fn open_folder(owner: usize, title: &'static str) -> Receiver<Picked> {
     spawn(owner, title, Kind::Folder)
+}
+
+pub fn open_jar(owner: usize, title: &'static str) -> Receiver<Picked> {
+    spawn(owner, title, Kind::Jar)
 }
 
 fn spawn(owner: usize, title: &'static str, kind: Kind) -> Receiver<Picked> {
@@ -109,6 +114,14 @@ fn show(owner: usize, title: &str, kind: Kind) -> Picked {
                             pszSpec: PCWSTR(all_pat.as_ptr()),
                         },
                     ])?;
+                }
+                Kind::Jar => {
+                    let name = HSTRING::from("Minecraft");
+                    let pattern = HSTRING::from("*.jar");
+                    dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                        pszName: PCWSTR(name.as_ptr()),
+                        pszSpec: PCWSTR(pattern.as_ptr()),
+                    }])?;
                 }
                 Kind::Folder => {}
             }
