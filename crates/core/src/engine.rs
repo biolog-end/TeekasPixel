@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
-use crate::cost::{cost, CostParams, Grid, Target, REFERENCE_SIDE};
+use crate::cost::{CostParams, Grid, Target, REFERENCE_SIDE};
 use crate::hungarian;
 use crate::swap::{RoundOpts, SwapSolver};
 
@@ -130,6 +130,12 @@ enum Cmd {
     /// Streaming video/camera frame: updates target in place without annealing.
     RetargetLive(Box<dyn Any + Send>),
     Weights(Vec<f32>),
+    /// `(element, new look)` pairs, each element once, a `Vec<(u32, [f32; D])>`.
+    Recolour(Box<dyn Any + Send>),
+    /// Streaming source frame: every element's new look, a `Vec<[f32; D]>`.
+    RecolourLive(Box<dyn Any + Send>),
+    /// A ready `slot -> element` map.
+    Place(Vec<u32>),
     Finish(bool),
     Stop,
 }
@@ -181,10 +187,7 @@ impl Engine {
         let handle = std::thread::Builder::new()
             .name("assignment".into())
             .spawn(move || {
-                // Swaps are memory-bound: two thirds of the hardware threads
-                // keep ~95% of the throughput and leave the rest to rendering.
-                let threads = std::thread::available_parallelism().map_or(1, |n| (n.get() * 2 / 3).max(1));
-                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("rayon pool");
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads(grid)).build().expect("rayon pool");
                 pool.install(|| Worker::new(grid, elem_lab, target, params, worker_shared, rx).run());
             })
             .expect("spawn assignment thread");
@@ -222,6 +225,25 @@ impl Engine {
     /// New per-slot colour weights for the current target.
     pub fn set_weights(&self, weight: Vec<f32>) {
         self.send(Cmd::Weights(weight));
+    }
+
+    /// Gives elements, each once, new looks where they are now; the solve carries on from
+    /// the current assignment without annealing.
+    pub fn recolour<const D: usize>(&self, looks: Vec<(u32, [f32; D])>) {
+        assert_eq!(D, self.dim, "look size differs from the engine's");
+        self.send(Cmd::Recolour(Box::new(looks)));
+    }
+
+    /// Streaming source frame: every element gets a new look, indexed by
+    /// element id. Like `retarget_live`, follows at once without annealing.
+    pub fn recolour_live<const D: usize>(&self, looks: Vec<[f32; D]>) {
+        assert_eq!(D, self.dim, "look size differs from the engine's");
+        self.send(Cmd::RecolourLive(Box::new(looks)));
+    }
+
+    /// Puts elements where the caller already knows they belong.
+    pub fn place(&self, slot_to_elem: Vec<u32>) {
+        self.send(Cmd::Place(slot_to_elem));
     }
 
     /// `true`: wind the solve down — swaps must gain more and more to be
@@ -279,6 +301,18 @@ impl Drop for Engine {
     }
 }
 
+/// Swaps are memory-bound: two thirds of the hardware threads keep ~95% of the
+/// throughput and leave the rest to rendering. Rounds on a small grid are so
+/// short that threads mostly wait for each other: there one third does as well.
+fn threads(grid: Grid) -> usize {
+    let all = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let share = if grid.len() <= SMALL_GRID { all / 3 } else { all * 2 / 3 };
+    share.max(1)
+}
+
+/// Slots of a 128×128 grid.
+const SMALL_GRID: usize = 1 << 14;
+
 /// The solver goes idle only after this many rounds *and* this much time
 /// without a single accepted swap: each round samples one offset out of ~4n,
 /// so a few hundred idle rounds alone can stop while fixes remain.
@@ -334,28 +368,15 @@ struct Reveal {
 impl Reveal {
     fn new<const D: usize>(solver: &SwapSolver<D>, goal: Vec<u32>, params: CostParams) -> Self {
         let cells = solver.cells();
-        let (grid, target) = (solver.grid(), solver.target());
-        let k = params.distance_factor(grid);
         let mut elem_slot = vec![0u32; goal.len()];
         for (s, c) in cells.iter().enumerate() {
             elem_slot[c.id as usize] = s as u32;
         }
-        let at = |s: usize, c: &crate::swap::Cell<D>| {
-            cost(
-                c.lab,
-                c.anchor,
-                target.lab[s],
-                target.weight[s],
-                grid.slot_pos(s),
-                k,
-                params.law,
-            )
-        };
         let mut order: Vec<(f32, u32)> = (0..cells.len())
             .filter(|&s| cells[s].id != goal[s])
             .map(|s| {
                 let incoming = &cells[elem_slot[goal[s] as usize] as usize];
-                (at(s, &cells[s]) - at(s, incoming), s as u32)
+                (solver.cost_in(s, &cells[s], params) - solver.cost_in(s, incoming, params), s as u32)
             })
             .collect();
         order.sort_by(|x, y| y.0.total_cmp(&x.0));
@@ -393,7 +414,6 @@ impl Reveal {
 }
 
 struct Worker<const D: usize> {
-    elem_lab: Vec<[f32; D]>,
     solver: SwapSolver<D>,
     params: EngineParams,
     shared: Arc<Shared>,
@@ -432,10 +452,10 @@ impl<const D: usize> Worker<D> {
         rx: Receiver<Cmd>,
     ) -> Self {
         let solver = SwapSolver::new(grid, &elem_lab, target);
+        drop(elem_lab);
         let cost = solver.total_cost(params.cost);
         let now = Instant::now();
         let mut worker = Self {
-            elem_lab,
             solver,
             params,
             shared,
@@ -576,16 +596,21 @@ impl<const D: usize> Worker<D> {
         let t = t
             .downcast::<Target<D>>()
             .expect("look size checked by Engine::retarget_live");
-        self.live = true;
-        self.finishing = None;
-        self.anneal = None;
-        self.need_exact = false;
-        self.reveal = None;
+        self.follow();
         self.cost = self.solver.retarget_live(*t);
         self.reset_idle();
         self.last_refill = Instant::now();
         self.budget = self.budget.min(1.0);
         self.publish_status();
+    }
+
+    /// Drops everything that assumes a goal which stays put.
+    fn follow(&mut self) {
+        self.live = true;
+        self.finishing = None;
+        self.anneal = None;
+        self.need_exact = false;
+        self.reveal = None;
     }
 
     fn apply(&mut self, cmd: Cmd) -> bool {
@@ -621,8 +646,35 @@ impl<const D: usize> Worker<D> {
                 return true;
             }
             Cmd::Weights(w) => {
-                self.solver.set_weights(w);
+                self.solver.set_weights(&w);
                 self.restart();
+            }
+            Cmd::Recolour(looks) => {
+                let looks = looks
+                    .downcast::<Vec<(u32, [f32; D])>>()
+                    .expect("look size checked by Engine::recolour");
+                self.solver.recolour(*looks);
+                self.restart();
+                self.anneal = None;
+            }
+            Cmd::RecolourLive(looks) => {
+                let looks = looks
+                    .downcast::<Vec<[f32; D]>>()
+                    .expect("look size checked by Engine::recolour_live");
+                self.follow();
+                self.solver.set_looks(&looks);
+                self.solver.reanchor();
+                self.cost = self.solver.total_cost(self.params.cost);
+                self.reset_idle();
+            }
+            Cmd::Place(ids) => {
+                self.solver.set_assignment(&ids);
+                self.solver.reanchor();
+                self.anneal = None;
+                self.reveal = None;
+                self.cost = self.solver.total_cost(self.params.cost);
+                self.dirty = true;
+                self.reset_idle();
             }
             Cmd::Finish(on) => {
                 self.finishing = on.then(Instant::now);
@@ -661,9 +713,9 @@ impl<const D: usize> Worker<D> {
         let anchors = self.solver.element_anchors();
         let result = hungarian::solve(
             grid,
-            &self.elem_lab,
+            &self.solver.element_looks(),
             &anchors,
-            self.solver.target(),
+            &self.solver.target(),
             self.params.cost,
             &self.shared.exact_progress,
             &self.shared.interrupt,
@@ -677,7 +729,7 @@ impl<const D: usize> Worker<D> {
             self.last_refill = Instant::now();
             self.budget = 0.0;
         } else {
-            self.solver.set_assignment(&goal, &self.elem_lab);
+            self.solver.set_assignment(&goal);
             self.cost = self.solver.total_cost(self.params.cost);
             self.dirty = true;
         }
