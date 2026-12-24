@@ -1,0 +1,51 @@
+plugins {
+    id 'fabric-loom' version '1.7.4'
+}
+
+version = '0.4.0'
+group = 'dev.teekaspixel'
+base { archivesName = 'teekaspixel-mob-runner' }
+
+repositories { mavenCentral() }
+dependencies {
+    minecraft 'com.mojang:minecraft:1.21.1'
+    mappings 'net.fabricmc:yarn:1.21.1+build.3:v2'
+    modImplementation 'net.fabricmc:fabric-loader:0.16.14'
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(21)
+}
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}
+processResources {
+    inputs.property 'version', project.version
+    filesMatching('fabric.mod.json') { expand 'version': project.version }
+}
+
+// A client in a hidden window that plays one show and takes screenshots.
+sourceSets {
+    smoke {
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+        runtimeClasspath += sourceSets.main.output + sourceSets.main.runtimeClasspath
+    }
+}
+loom {
+    mods {
+        teekaspixel { sourceSet sourceSets.main }
+        teekaspixel_smoke { sourceSet sourceSets.smoke }
+    }
+    runs {
+        smoke {
+            client()
+            source sourceSets.smoke
+            runDir 'run'
+            vmArg '-Xmx2G'
+            programArgs '--assetsDir', System.getenv('APPDATA') + '/.minecraft/assets'
+        }
+    }
+}
+// Reuse the locally installed assets for the smoke run.
+if (project.hasProperty('localAssets')) { tasks.matching { it.name == 'downloadAssets' }.configureEach { enabled = false } }

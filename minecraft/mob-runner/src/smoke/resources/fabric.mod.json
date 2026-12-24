@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "teekaspixel_smoke",
+  "version": "1",
+  "environment": "client",
+  "entrypoints": { "client": ["dev.teekaspixel.smoke.SmokeMod"] },
+  "mixins": ["teekaspixel_smoke.mixins.json"],
+  "depends": { "teekaspixel": "*" }
+}

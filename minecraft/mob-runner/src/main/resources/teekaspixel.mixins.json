@@ -1,0 +1,17 @@
+{
+  "required": true,
+  "package": "dev.teekaspixel.runner.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "ClientMixin",
+    "CrowdMixin",
+    "FogMixin",
+    "FovMixin",
+    "GameMenuMixin",
+    "GrassMixin",
+    "HorseVariantInvoker",
+    "PlayerLeaveMixin",
+    "WorldLightMixin"
+  ],
+  "injectors": { "defaultRequire": 1 }
+}

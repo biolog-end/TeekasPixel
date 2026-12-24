@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "teekaspixel",
+  "version": "${version}",
+  "name": "TeekasPixel Mob Runner",
+  "description": "A crowd of mobs runs across a platform and builds a picture, as planned by TeekasPixel.",
+  "authors": ["TeekasPixel"],
+  "license": "MIT",
+  "environment": "client",
+  "mixins": ["teekaspixel.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.1",
+    "java": ">=21"
+  }
+}

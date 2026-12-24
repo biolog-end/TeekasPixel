@@ -1,0 +1,16 @@
+{
+  "teekaspixel.title": "TeekasPixel: забег мобов",
+  "teekaspixel.empty": "Файлов .bin пока нет. Сохрани его из TeekasPixel в папку «teekaspixel» или перетащи сюда.",
+  "teekaspixel.folder": "Открыть папку",
+  "teekaspixel.refresh": "Обновить",
+  "teekaspixel.replay": "Бежать заново",
+  "teekaspixel.pause": "Пауза",
+  "teekaspixel.resume": "Продолжить",
+  "teekaspixel.stop": "Остановить и вернуться",
+  "teekaspixel.zoom": "Размер мобов",
+  "teekaspixel.zoom_hint": "×1: моб вписан в один блок. Увеличенные стоят на тех же местах, просто пола между ними видно меньше. Shift+клик листает назад.",
+  "teekaspixel.page": "%s / %s",
+  "teekaspixel.info": "мобов: %s, блоков: %s × %s, %s с",
+  "teekaspixel.local_only": "Работает только в одиночном мире",
+  "teekaspixel.failed": "TeekasPixel: %s"
+}

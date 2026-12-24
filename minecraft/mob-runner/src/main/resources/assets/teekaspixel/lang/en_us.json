@@ -1,0 +1,16 @@
+{
+  "teekaspixel.title": "TeekasPixel: mob run",
+  "teekaspixel.empty": "No .bin files yet. Export one from TeekasPixel into the \"teekaspixel\" folder or drop it here.",
+  "teekaspixel.folder": "Open folder",
+  "teekaspixel.refresh": "Refresh",
+  "teekaspixel.replay": "Run again",
+  "teekaspixel.pause": "Pause",
+  "teekaspixel.resume": "Resume",
+  "teekaspixel.stop": "Stop and go back",
+  "teekaspixel.zoom": "Mob size",
+  "teekaspixel.zoom_hint": "×1: a mob fits one block. Bigger ones stand in the same places, with less floor between them. Shift-click goes back.",
+  "teekaspixel.page": "%s / %s",
+  "teekaspixel.info": "%s mobs, %s × %s blocks, %s s",
+  "teekaspixel.local_only": "Works only in a singleplayer world",
+  "teekaspixel.failed": "TeekasPixel: %s"
+}
